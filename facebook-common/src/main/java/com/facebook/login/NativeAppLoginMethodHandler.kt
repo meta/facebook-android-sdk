@@ -25,6 +25,7 @@ import com.facebook.internal.ServerProtocol.getErrorConnectionFailure
 import com.facebook.internal.ServerProtocol.getErrorsProxyAuthDisabled
 import com.facebook.internal.ServerProtocol.getErrorsUserCanceled
 import com.facebook.internal.Utility.isNullOrEmpty
+import com.facebook.internal.login.HttpsLoginAttempt
 import java.util.UUID
 import org.json.JSONObject
 
@@ -62,22 +63,27 @@ abstract class NativeAppLoginMethodHandler : LoginMethodHandler {
   private fun processSuccessResponse(request: LoginClient.Request, extras: Bundle) {
     if (extras.containsKey("code") && !isNullOrEmpty(extras.getString("code"))) {
       // if contains "code" which mean this is code flow and need to exchange for token
+      val generation = httpsRedirectGeneration
       getExecutor().execute {
+        if (generation != null && (!loginClient.isHttpsRequestCurrent(this, generation) ||
+            HttpsLoginAttempt.read(generation)?.phase != HttpsLoginAttempt.Phase.PROCESSING)) {
+          return@execute
+        }
         try {
           val processedExtras = processCodeExchange(request, extras)
-          val generation = httpsRedirectGeneration
-          if (generation != null) loginClient.withHttpsAttempt(this, generation) {
-            handleResultOk(request, processedExtras)
+          if (generation != null) {
+            val outcome = createLoginResult(request, processedExtras, generation)
+            loginClient.withHttpsAttempt(this, generation) { loginClient.completeAndValidate(outcome) }
           } else handleResultOk(request, processedExtras)
         } catch (ex: FacebookServiceException) {
           val requestError = ex.requestError
-          finishCurrentResponse {
+          finishCurrentResponse(generation) {
             handleResultError(
                 request, requestError.errorType, requestError.errorMessage,
                 requestError.errorCode.toString())
           }
         } catch (ex: FacebookException) {
-          finishCurrentResponse { handleResultError(request, null, ex.message, null) }
+          finishCurrentResponse(generation) { handleResultError(request, null, ex.message, null) }
         }
       }
     } else {
@@ -86,8 +92,7 @@ abstract class NativeAppLoginMethodHandler : LoginMethodHandler {
     }
   }
 
-  private fun finishCurrentResponse(action: () -> Unit) {
-    val generation = httpsRedirectGeneration
+  private fun finishCurrentResponse(generation: String?, action: () -> Unit) {
     if (generation != null) loginClient.withHttpsAttempt(this, generation, action)
     else action()
   }
@@ -174,19 +179,24 @@ abstract class NativeAppLoginMethodHandler : LoginMethodHandler {
   }
 
   protected open fun handleResultOk(request: LoginClient.Request, extras: Bundle) {
-    try {
+    completeLogin(createLoginResult(request, extras, httpsRedirectGeneration))
+  }
+
+  private fun createLoginResult(
+      request: LoginClient.Request, extras: Bundle, generation: String?
+  ): LoginClient.Result {
+    return try {
       val token =
           createAccessTokenFromWebBundle(
               request.permissions, extras, tokenSource, request.applicationId)
       val authenticationToken = createAuthenticationTokenFromWebBundle(extras, request.nonce)
-      if (httpsRedirectGeneration != null && token == null) {
-        completeLogin(LoginClient.Result.createErrorResult(request, null, "No access token in HTTPS result"))
-        return
+      if (generation != null && token == null) {
+        LoginClient.Result.createErrorResult(request, null, "No access token in HTTPS result")
+      } else {
+        LoginClient.Result.createCompositeTokenResult(request, token, authenticationToken)
       }
-      completeLogin(
-          LoginClient.Result.createCompositeTokenResult(request, token, authenticationToken))
     } catch (ex: FacebookException) {
-      completeLogin(LoginClient.Result.createErrorResult(request, null, ex.message))
+      LoginClient.Result.createErrorResult(request, null, ex.message)
     }
   }
 

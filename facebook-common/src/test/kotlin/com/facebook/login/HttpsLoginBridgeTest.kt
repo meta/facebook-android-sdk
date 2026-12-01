@@ -18,10 +18,14 @@ import android.content.pm.ActivityInfo
 import android.content.pm.ResolveInfo
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import androidx.fragment.app.Fragment
 import androidx.test.core.app.ApplicationProvider
 import com.facebook.AccessToken
+import com.facebook.AuthenticationToken
+import com.facebook.AuthenticationTokenClaims
 import com.facebook.CallbackManager
 import com.facebook.CustomTabActivity
 import com.facebook.CustomTabMainActivity
@@ -29,11 +33,16 @@ import com.facebook.FacebookActivity
 import com.facebook.FacebookCallback
 import com.facebook.FacebookSdk
 import com.facebook.FacebookTestCase
+import com.facebook.GraphRequest
+import com.facebook.GraphResponse
 import com.facebook.common.R
+import com.facebook.internal.security.OidcSecurityUtil
 import com.facebook.internal.login.HttpsLoginAttempt
 import com.facebook.internal.login.HttpsLoginRedirectActivity
 import com.facebook.internal.login.HttpsLoginProviderTestHelper
 import java.net.URLEncoder
+import java.security.KeyPairGenerator
+import java.security.Signature
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
@@ -47,10 +56,14 @@ import org.junit.Test
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
+import org.json.JSONObject
 import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.annotation.RealObject
 import org.robolectric.shadows.ShadowLooper
 
 /** Real SDK handlers and Fragment/Activity envelopes; all values are synthetic, with no startup/network. */
@@ -95,7 +108,6 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
     val exchangeEntered = CountDownLatch(1)
     val releaseExchange = CountDownLatch(1)
     var exchangeRedirect: String? = null
-    var processedResults = 0
 
     override fun tryAuthorize(request: LoginClient.Request): Int {
       val intent = Intent().setClassName("com.facebook.katana", "com.facebook.katana.ProxyAuth")
@@ -114,12 +126,58 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
       }
     }
 
-    override fun handleResultOk(request: LoginClient.Request, extras: Bundle) {
-      processedResults++
-      super.handleResultOk(request, extras)
-    }
-
     override fun describeContents(): Int = 0
+  }
+
+  /** Replace only exchange/key transport; real claims, RSA verification and token factories run. */
+  @Implements(value = GraphRequest::class, isInAndroidSdk = false)
+  class CodeExchangeTransport {
+    @RealObject lateinit var request: GraphRequest
+
+    @Implementation
+    fun executeAndWait(): GraphResponse = GraphResponse(request, null, response.toString(), response)
+
+    companion object {
+      lateinit var response: JSONObject
+    }
+  }
+
+  @Implements(value = OidcSecurityUtil::class, isInAndroidSdk = false)
+  class SigningKeyTransport {
+    companion object {
+      lateinit var publicKey: String
+      var entered = CountDownLatch(1)
+      var release = CountDownLatch(1)
+      val lookupThread = AtomicReference<Thread?>()
+
+      @JvmStatic
+      @Implementation
+      fun getRawKeyFromEndPoint(kid: String): String {
+        check(kid == "synthetic-https-key")
+        lookupThread.set(Thread.currentThread())
+        entered.countDown()
+        check(release.await(5, TimeUnit.SECONDS)) { "Synthetic key lookup was not released" }
+        return publicKey
+      }
+    }
+  }
+
+  private fun signedIdToken(nonce: String): String {
+    val keyPair = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }.generateKeyPair()
+    SigningKeyTransport.publicKey = "-----BEGIN PUBLIC KEY-----\n" +
+        Base64.encodeToString(keyPair.public.encoded, Base64.NO_WRAP) + "\n-----END PUBLIC KEY-----"
+    val header = Base64.encodeToString(JSONObject().put("alg", "RS256").put("typ", "JWT")
+        .put("kid", "synthetic-https-key").toString().toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+    val now = System.currentTimeMillis() / 1000
+    val claims = AuthenticationTokenClaims("synthetic-jti", AuthenticationTokenTestUtil.ISS,
+        AuthenticationTokenTestUtil.APP_ID, nonce, now + 3600, now,
+        AuthenticationTokenTestUtil.SUB).toEnCodedString()
+    val data = "$header.$claims"
+    val signature = Signature.getInstance("SHA256withRSA").apply {
+      initSign(keyPair.private)
+      update(data.toByteArray(Charsets.UTF_8))
+    }.sign()
+    return "$data." + Base64.encodeToString(signature, Base64.URL_SAFE or Base64.NO_WRAP)
   }
 
   private val callback = "https://example.com/login/callback"
@@ -127,6 +185,7 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
   private var oldInitialized = false
   private var oldPrefetch = false
   private var oldToken: AccessToken? = null
+  private var oldIdToken: AuthenticationToken? = null
   private var oldUserSettingsInitialized = false
   private var oldAutoLogValue: Any? = null
   private var oldManagerLogger: Any? = null
@@ -172,7 +231,9 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
     oldManagerLogger = managerLogger.get(null)
     managerLogger.set(null, mock<LoginLogger>())
     oldToken = AccessToken.getCurrentAccessToken()
+    oldIdToken = AuthenticationToken.getCurrentAuthenticationToken()
     AccessToken.setCurrentAccessToken(null)
+    AuthenticationToken.setCurrentAuthenticationToken(null)
     work.clear()
     HttpsLoginAttempt.resetForTests()
     resolve(Intent(Intent.ACTION_VIEW, Uri.parse(callback))
@@ -203,6 +264,7 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
     controllers.forEach { it.destroy() }
     HttpsLoginAttempt.resetForTests()
     AccessToken.setCurrentAccessToken(oldToken)
+    AuthenticationToken.setCurrentAuthenticationToken(oldIdToken)
     managerLoggerClass.getDeclaredField("logger").apply { isAccessible = true }.set(null, oldManagerLogger)
     val autoLog = userSettingsClass.getDeclaredField("autoLogAppEventsEnabledLocally")
         .apply { isAccessible = true }.get(null)
@@ -431,6 +493,89 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
   }
 
   @Test
+  @Config(shadows = [CodeExchangeTransport::class, SigningKeyTransport::class])
+  fun `HTTPS code exchange verifies real ID tokens off main and rejects cancelled or superseded results`() {
+    for (native in listOf(false, true)) {
+      for (transition in listOf("live", "cancel", "supersede", "invalid-signature")) {
+        AccessToken.setCurrentAccessToken(null)
+        AuthenticationToken.setCurrentAuthenticationToken(null)
+        arm(native = native)
+        val originalClient = client
+        val originalHost = host
+        val originalRequest = request
+        val originalGeneration = generation
+        val results = trackCompletions()
+        val token = signedIdToken(request.nonce)
+        CodeExchangeTransport.response = JSONObject().put("access_token", "exchanged-synthetic")
+            .put("id_token", token)
+        SigningKeyTransport.entered = CountDownLatch(1)
+        SigningKeyTransport.release = CountDownLatch(1)
+        SigningKeyTransport.lookupThread.set(null)
+        deliver("code=synthetic-code&signed_request=x.eyJ1c2VyX2lkIjoiMTIzNCJ9")
+        val exchange = work.single()
+        work.clear()
+        val failure = AtomicReference<Throwable?>()
+        val worker = Thread {
+          try { exchange.run() } catch (error: Throwable) { failure.set(error) }
+        }
+        shadowOf(Looper.getMainLooper()).pause()
+        worker.start()
+        try {
+          assertThat(SigningKeyTransport.entered.await(1, TimeUnit.SECONDS))
+              .describedAs("key lookup stays on exchange worker: native=$native, $transition").isTrue()
+          assertThat(SigningKeyTransport.lookupThread.get()).isSameAs(worker)
+          var mainResponsive = false
+          Handler(Looper.getMainLooper()).post { mainResponsive = true }
+          ShadowLooper.idleMainLooper()
+          assertThat(mainResponsive).isTrue()
+          assertThat(SigningKeyTransport.release.count).isEqualTo(1L)
+          assertThat(results).isEmpty()
+          when (transition) {
+            "cancel" -> originalClient.cancelHttpsRedirect(originalGeneration)
+            "supersede" -> arm(native = native)
+            "invalid-signature" -> SigningKeyTransport.publicKey = AuthenticationTokenTestUtil.PUBLIC_KEY_STRING
+          }
+        } finally {
+          SigningKeyTransport.release.countDown()
+          worker.join(5000)
+        }
+        assertThat(worker.isAlive).isFalse()
+        assertThat(failure.get()).isNull()
+        ShadowLooper.idleMainLooper()
+        if (transition == "live") {
+          assertThat(results).hasSize(1)
+          assertThat(results.single().request).isSameAs(originalRequest)
+          assertThat(results.single().authenticationToken?.token).isEqualTo(token)
+          assertThat(appEvents()).containsExactly("success")
+          assertThat(AuthenticationToken.getCurrentAuthenticationToken()?.token).isEqualTo(token)
+        } else {
+          assertThat(AccessToken.getCurrentAccessToken()).isNull()
+          assertThat(AuthenticationToken.getCurrentAuthenticationToken()).isNull()
+          assertThat(originalHost.getSharedPreferences(
+              "com.facebook.login.AuthorizationClient.WebViewAuthHandler.TOKEN_STORE_KEY",
+              Context.MODE_PRIVATE).getString("TOKEN", null)).isNull()
+          if (transition == "cancel") {
+            assertThat(results.map { it.code }).containsExactly(LoginClient.Result.Code.CANCEL)
+          } else if (transition == "invalid-signature") {
+            assertThat(results.map { it.code }).containsExactly(LoginClient.Result.Code.ERROR)
+            assertThat(results.single().request).isSameAs(originalRequest)
+            assertThat(appEvents()).containsExactly("error")
+          } else {
+            assertThat(results).isEmpty()
+            assertThat(originalHost.isFinishing).isFalse()
+            assertThat(client.pendingRequest).isSameAs(request)
+            assertThat(HttpsLoginAttempt.read(generation)?.phase).isEqualTo(HttpsLoginAttempt.Phase.WAITING)
+          }
+        }
+        originalHost.getSharedPreferences(
+            "com.facebook.login.AuthorizationClient.WebViewAuthHandler.TOKEN_STORE_KEY",
+            Context.MODE_PRIVATE).edit().clear().commit()
+        work.clear()
+      }
+    }
+  }
+
+  @Test
   fun `successful exchange arriving after cancellation or supersession has no stale effects`() {
     // The live control proves that the fake transport still uses real native token/result factories.
     for (transition in listOf("live", "cancel", "supersede")) {
@@ -471,14 +616,12 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
       assertThat(failure.get()).isNull()
       ShadowLooper.idleMainLooper()
       if (transition == "live") {
-        assertThat(exchangeHandler.processedResults).isEqualTo(1)
         assertThat(originalResults).hasSize(1)
         assertThat(outcome().request).isSameAs(originalRequest)
         assertThat(outcome().token?.token).isEqualTo("exchanged-synthetic")
         assertThat(appEvents()).containsExactly("success")
         assertThat(AccessToken.getCurrentAccessToken()?.token).isEqualTo("exchanged-synthetic")
       } else {
-        assertThat(exchangeHandler.processedResults).isZero()
         assertThat(AccessToken.getCurrentAccessToken()).isNull()
         if (transition == "cancel") {
           assertThat(originalResults).hasSize(1)
@@ -813,18 +956,20 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
 
   @Test
   fun `code response uses HTTPS exchange URI and cancellation beats queued work`() {
-    arm()
-    deliver("code=synthetic-code&signed_request=x.eyJ1c2VyX2lkIjoiMTIzNCJ9")
-    assertThat(handler.codeExchangeRedirectUri()).isEqualTo(callback)
-    assertThat(host.isFinishing).isFalse()
-    assertThat(work).hasSize(1) // Only the newly queued code-exchange task may be executed.
-    val exchange = work.single()
-    work.clear()
-    client.cancelHttpsRedirect(generation)
-    exchange.run() // Cancelled guard rejects before constructing/executing GraphRequest.
-    ShadowLooper.idleMainLooper()
-    assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.CANCEL)
-    assertThat(AccessToken.getCurrentAccessToken()).isNull()
+    for (native in listOf(false, true)) {
+      arm(native = native)
+      deliver("code=synthetic-code&signed_request=x.eyJ1c2VyX2lkIjoiMTIzNCJ9")
+      assertThat(handler.codeExchangeRedirectUri()).isEqualTo(callback)
+      assertThat(host.isFinishing).isFalse()
+      assertThat(work).hasSize(1) // Only the newly queued code-exchange task may be executed.
+      val exchange = work.single()
+      work.clear()
+      client.cancelHttpsRedirect(generation)
+      exchange.run() // Cancelled guard rejects before constructing/executing GraphRequest.
+      ShadowLooper.idleMainLooper()
+      assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.CANCEL)
+      assertThat(AccessToken.getCurrentAccessToken()).isNull()
+    }
   }
 
   @Test

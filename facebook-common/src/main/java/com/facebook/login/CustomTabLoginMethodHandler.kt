@@ -32,6 +32,7 @@ import com.facebook.internal.Utility.generateRandomString
 import com.facebook.internal.Utility.isNullOrEmpty
 import com.facebook.internal.Utility.parseUrlQueryString
 import com.facebook.internal.Validate
+import com.facebook.internal.login.HttpsLoginAttempt
 import com.facebook.login.LoginClient.Request
 import java.lang.NumberFormatException
 import org.json.JSONException
@@ -274,10 +275,23 @@ class CustomTabLoginMethodHandler : WebLoginMethodHandler {
         return
       }
       getExecutor().execute {
+        if (https && (generation == null ||
+            !loginClient.isHttpsRequestCurrent(this, generation) ||
+            HttpsLoginAttempt.read(generation)?.phase != HttpsLoginAttempt.Phase.PROCESSING)) {
+          return@execute
+        }
+        var processedValues: Bundle? = null
+        var exchangeError: FacebookException? = null
         try {
-          complete(processCodeExchange(request, values), null)
+          processedValues = processCodeExchange(request, values)
         } catch (ex: FacebookException) {
-          complete(null, ex)
+          exchangeError = ex
+        }
+        if (https && generation != null) {
+          val outcome = createResponseResult(request, processedValues, exchangeError)
+          loginClient.withHttpsAttempt(this, generation) { completeResponse(outcome, processedValues) }
+        } else {
+          complete(processedValues, exchangeError)
         }
       }
     } else if (error == "access_denied" || error == "OAuthAccessDeniedException" ||

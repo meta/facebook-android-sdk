@@ -185,16 +185,15 @@ abstract class WebLoginMethodHandler : LoginMethodHandler {
   protected fun completeResponse(
       request: LoginClient.Request, values: Bundle?, error: FacebookException?
   ) {
-    val loginClient = loginClient
-    e2e = null
-    // Standard result processing, including existing cookie-token and token-factory behavior.
-    var outcome: LoginClient.Result
+    completeResponse(createResponseResult(request, values, error), values)
+  }
+
+  /** Token parsing and signature verification have no completion or cookie side effects. */
+  internal fun createResponseResult(
+      request: LoginClient.Request, values: Bundle?, error: FacebookException?
+  ): LoginClient.Result {
     if (values != null) {
-      // Actual e2e we got from the dialog should be used for logging.
-      if (values.containsKey(ServerProtocol.DIALOG_PARAM_E2E)) {
-        e2e = values.getString(ServerProtocol.DIALOG_PARAM_E2E)
-      }
-      try {
+      return try {
         val token =
             createAccessTokenFromWebBundle(
                 request.permissions, values, tokenSource, request.applicationId)
@@ -202,50 +201,42 @@ abstract class WebLoginMethodHandler : LoginMethodHandler {
         if (httpsRedirectGeneration != null && token == null) {
           throw FacebookException("No access token in HTTPS result")
         }
-        outcome =
-            LoginClient.Result.createCompositeTokenResult(
-                loginClient.pendingRequest, token, authenticationToken)
-
-        val generation = httpsRedirectGeneration
-        if (generation != null && !loginClient.isHttpsCurrent(this, generation)) return
-        // Ensure any cookies set by the dialog are saved
-        // This is to work around a bug where CookieManager may fail to instantiate if
-        // CookieSyncManager has never been created.
-        if (loginClient.activity != null) {
-          try {
-            @Suppress("DEPRECATION")
-            val syncManager = android.webkit.CookieSyncManager.createInstance(loginClient.activity)
-            @Suppress("DEPRECATION")
-            syncManager.sync()
-          } catch (e: Exception) {
-            // A crash happens in clearing the cookies. It's likely that webview is not available.
-          }
-          if (token != null) {
-            saveCookieToken(token.token)
-          }
-        }
+        LoginClient.Result.createCompositeTokenResult(request, token, authenticationToken)
       } catch (ex: FacebookException) {
-        outcome = LoginClient.Result.createErrorResult(loginClient.pendingRequest, null, ex.message)
+        LoginClient.Result.createErrorResult(request, null, ex.message)
       }
-    } else {
-      if (error is FacebookOperationCanceledException) {
-        outcome =
-            LoginClient.Result.createCancelResult(
-                loginClient.pendingRequest, USER_CANCELED_LOG_IN_ERROR_MESSAGE)
-      } else {
-        // Something went wrong, don't log a completion event since it will skew timing
-        // results.
-        e2e = null
-        var errorCode: String? = null
-        var errorMessage = error?.message
-        if (error is FacebookServiceException) {
-          val requestError = error.requestError
-          errorCode = requestError.errorCode.toString()
-          errorMessage = requestError.toString()
+    }
+    if (error is FacebookOperationCanceledException) {
+      return LoginClient.Result.createCancelResult(request, USER_CANCELED_LOG_IN_ERROR_MESSAGE)
+    }
+    var errorCode: String? = null
+    var errorMessage = error?.message
+    if (error is FacebookServiceException) {
+      val requestError = error.requestError
+      errorCode = requestError.errorCode.toString()
+      errorMessage = requestError.toString()
+    }
+    return LoginClient.Result.createErrorResult(request, null, errorMessage, errorCode)
+  }
+
+  /** HTTPS code exchanges call this on main only after rechecking their captured generation. */
+  internal fun completeResponse(outcome: LoginClient.Result, values: Bundle?) {
+    val loginClient = loginClient
+    e2e = values?.getString(ServerProtocol.DIALOG_PARAM_E2E)
+    if (outcome.code == LoginClient.Result.Code.SUCCESS) {
+      val generation = httpsRedirectGeneration
+      if (generation != null && !loginClient.isHttpsCurrent(this, generation)) return
+      // Ensure any cookies set by the dialog are saved, preserving existing cookie-token behavior.
+      if (loginClient.activity != null) {
+        try {
+          @Suppress("DEPRECATION")
+          val syncManager = android.webkit.CookieSyncManager.createInstance(loginClient.activity)
+          @Suppress("DEPRECATION")
+          syncManager.sync()
+        } catch (e: Exception) {
+          // WebView may be unavailable on this device.
         }
-        outcome =
-            LoginClient.Result.createErrorResult(
-                loginClient.pendingRequest, null, errorMessage, errorCode)
+        outcome.token?.let { saveCookieToken(it.token) }
       }
     }
     if (!isNullOrEmpty(e2e)) {
