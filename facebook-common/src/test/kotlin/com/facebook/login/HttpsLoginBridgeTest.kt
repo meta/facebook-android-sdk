@@ -45,6 +45,7 @@ import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import org.mockito.kotlin.mock
+import org.mockito.kotlin.whenever
 import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
@@ -67,6 +68,15 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
   }
 
   class Host : FacebookActivity() {
+    var nativeResultAfterSave: Int? = null
+
+    override fun onSaveInstanceState(outState: Bundle) {
+      super.onSaveInstanceState(outState)
+      nativeResultAfterSave?.let {
+        activityResultRegistry.dispatchResult(it, Activity.RESULT_CANCELED, null)
+      }
+    }
+
     override fun getFragment(): Fragment {
       supportFragmentManager.findFragmentByTag("test-login")?.let { return it }
       val fragment = ProbeFragment()
@@ -129,6 +139,7 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
   private lateinit var request: LoginClient.Request
   private lateinit var handler: LoginMethodHandler
   private lateinit var launch: Intent
+  private var launchRequestCode: Int = 0
   private lateinit var generation: String
 
   @Before
@@ -136,6 +147,7 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     for ((name, value) in mapOf("applicationContext" to context,
         "applicationId" to AuthenticationTokenTestUtil.APP_ID,
+        "redirectURI" to "https://sdk-default.example/authorize",
         "executor" to Executor { work.add(it) })) {
       val field = FacebookSdk::class.java.getDeclaredField(name).apply { isAccessible = true }
       oldFields[name] = field.get(null)
@@ -227,7 +239,9 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
     }
     client.install(request, handler)
     assertThat(handler.tryAuthorize(request)).isEqualTo(1)
-    launch = shadowOf(host).nextStartedActivityForResult.intent
+    val started = shadowOf(host).nextStartedActivityForResult
+    launch = started.intent
+    launchRequestCode = started.requestCode
     if (https) generation = checkNotNull(client.httpsRedirectGeneration)
     work.clear() // Drop queued LVA/gatekeeper refresh; these tests never execute SDK metadata work.
   }
@@ -240,14 +254,22 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
       callback + "?state=" + URLEncoder.encode(state(), "UTF-8") + "&" + fields
 
   private fun deliver(fields: String = "access_token=synthetic&signed_request=x.eyJ1c2VyX2lkIjoiMTIzNCJ9") {
+    acceptReservedDelivery(reserveDelivery(fields))
+  }
+
+  private fun reserveDelivery(fields: String): Intent {
     val incoming = Intent(Intent.ACTION_VIEW, Uri.parse(raw(fields)))
     val receiver = Robolectric.buildActivity(HttpsLoginRedirectActivity::class.java, incoming).create()
     val forward = shadowOf(receiver.get()).nextStartedActivity
     assertThat(forward.component).isEqualTo(host.componentName)
     assertThat(incoming.data).isNull()
+    receiver.destroy()
+    return forward
+  }
+
+  private fun acceptReservedDelivery(forward: Intent) {
     controllers.last().newIntent(forward)
     assertThat(forward.extras).isNull()
-    receiver.destroy()
   }
 
   @Suppress("DEPRECATION")
@@ -363,14 +385,7 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
     }
   }
 
-  @Test
-  fun `configuration recreation retains the owning client and completes on the new host`() {
-    arm(native = true)
-    val originalHost = host
-    val originalFragment = fragment
-    val originalClient = client
-    val originalRequest = request
-    val results = trackCompletions()
+  private fun recreateHost() {
     val controller = controllers.last()
     controller.resume().visible()
     val configuration = Configuration(host.resources.configuration).apply {
@@ -382,6 +397,91 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
     host = controller.get()
     fragment = host.currentFragment as ProbeFragment
     client = fragment.loginClient as ProbeClient
+  }
+
+  @Test
+  fun `parcelled explicit CCT callback survives host recreation and completes only a live attempt`() {
+    arm()
+    assertThat(request.redirectURI).isNotEqualTo(FacebookSdk.getRedirectURI())
+    val parcel = android.os.Parcel.obtain()
+    val restored: CustomTabLoginMethodHandler
+    try {
+      handler.writeToParcel(parcel, 0)
+      val bytes = parcel.marshall()
+      parcel.unmarshall(bytes, 0, bytes.size)
+      parcel.setDataPosition(0)
+      restored = CustomTabLoginMethodHandler.CREATOR.createFromParcel(parcel)
+    } finally { parcel.recycle() }
+    restored.loginClient = client
+    client.install(request, restored)
+    handler = restored
+    assertThat(CustomTabLoginMethodHandler::class.java.getDeclaredMethod("getRedirectUrl")
+        .apply { isAccessible = true }.invoke(restored)).isEqualTo(callback)
+    val results = trackCompletions()
+    recreateHost()
+    deliver()
+    assertThat(results.map { it.code }).containsExactly(LoginClient.Result.Code.SUCCESS)
+    assertThat(appEvents()).containsExactly("success")
+  }
+
+  @Test
+  fun `native result in the same host view gap keeps its original registry request code`() {
+    arm(native = true)
+    val results = trackCompletions()
+    host.supportFragmentManager.beginTransaction().detach(fragment).commitNow()
+    assertThat(host.activityResultRegistry.dispatchResult(launchRequestCode, Activity.RESULT_CANCELED, null))
+        .isTrue()
+    assertThat(results).isEmpty()
+    host.supportFragmentManager.beginTransaction().attach(fragment).commitNow()
+    assertThat(results.map { it.code }).containsExactly(LoginClient.Result.Code.CANCEL)
+  }
+
+  @Test
+  fun `native result after host save snapshot survives retained fragment recreation`() {
+    arm(native = true)
+    val originalFragment = fragment
+    val results = trackCompletions()
+    host.nativeResultAfterSave = launchRequestCode
+    recreateHost()
+    assertThat(fragment).isSameAs(originalFragment)
+    assertThat(results.map { it.code }).containsExactly(LoginClient.Result.Code.CANCEL)
+    assertThat(appEvents()).containsExactly("cancel")
+  }
+
+  @Test
+  fun `HTTPS description-only OAuth errors already reach the normal app error callback`() {
+    for (native in listOf(false, true)) {
+      arm(native = native)
+      val results = trackCompletions()
+      deliver("error_description=synthetic-denial")
+      assertThat(results.map { it.code }).containsExactly(LoginClient.Result.Code.ERROR)
+      assertThat(results.single().errorMessage).contains("synthetic-denial")
+      assertThat(appEvents()).containsExactly("error")
+      assertThat(work).isEmpty()
+    }
+  }
+
+  @Test
+  fun `bound native Back still cancels after host recreation`() {
+    arm(native = true)
+    val originalFragment = fragment
+    val results = trackCompletions()
+    recreateHost()
+    assertThat(fragment).isSameAs(originalFragment)
+    assertThat(host.activityResultRegistry.dispatchResult(launchRequestCode, Activity.RESULT_CANCELED, null)).isTrue()
+    assertThat(results.map { it.code }).containsExactly(LoginClient.Result.Code.CANCEL)
+    assertThat(appEvents()).containsExactly("cancel")
+  }
+
+  @Test
+  fun `configuration recreation retains the owning client and completes on the new host`() {
+    arm(native = true)
+    val originalHost = host
+    val originalFragment = fragment
+    val originalClient = client
+    val originalRequest = request
+    val results = trackCompletions()
+    recreateHost()
     assertThat(host).isNotSameAs(originalHost)
     assertThat(fragment).isSameAs(originalFragment)
     assertThat(client).isSameAs(originalClient)
@@ -468,30 +568,91 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
   }
 
   @Test
-  fun `CCT teardown before HTTPS receipt still completes through the normal result envelope`() {
+  fun `Custom Tab back cancels once and an old result cannot cancel a fresh host`() {
     arm()
+    val oldHost = host
+    val oldFragment = fragment
+    val oldUrl = raw()
+    val cancellations = trackCompletions()
     val tab = Robolectric.buildActivity(CustomTabMainActivity::class.java, launch).create().resume()
-    tab.pause().resume() // Actual ordinary CCT return-without-result sends RESULT_CANCELED.
-    assertThat(shadowOf(tab.get()).resultCode).isEqualTo(Activity.RESULT_CANCELED)
-    fragment.onActivityResult(1, shadowOf(tab.get()).resultCode, shadowOf(tab.get()).resultIntent)
-    assertThat(host.isFinishing).isFalse()
+    tab.pause().resume() // The wrapper sends an empty RESULT_CANCELED on return without a URL.
+    val result = shadowOf(tab.get())
+    assertThat(result.resultCode).isEqualTo(Activity.RESULT_CANCELED)
+    oldFragment.onActivityResult(1, result.resultCode, result.resultIntent)
+    assertThat(cancellations.map { it.code }).containsExactly(LoginClient.Result.Code.CANCEL)
+    assertThat(appEvents()).containsExactly("cancel")
+    assertThat(oldHost.isFinishing).isTrue()
+    rejectHttps(oldUrl)
+
+    arm()
+    assertThat(host).isNotSameAs(oldHost)
+    oldFragment.onActivityResult(1, result.resultCode, result.resultIntent)
+    assertThat(cancellations).hasSize(1)
+    assertThat(HttpsLoginAttempt.read(generation)?.phase).isEqualTo(HttpsLoginAttempt.Phase.WAITING)
     deliver()
-    assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.SUCCESS)
-    assertThat(outcome().token?.token).isEqualTo("synthetic")
-    assertThat(outcome().request).isSameAs(request)
-    assertThat(host.isFinishing).isTrue()
-    assertThat(HttpsLoginAttempt.read(generation)).isNull()
+    assertThat(appEvents()).containsExactly("success")
     tab.destroy()
   }
 
   @Test
-  fun `native launcher teardown before receipt does not finish the login host`() {
+  fun `native Back cancels the bound launch once without the pending screen button`() {
     arm(native = true)
+    val lateUrl = raw()
+    val cancellations = trackCompletions()
     shadowOf(host).receiveResult(launch, Activity.RESULT_CANCELED, null)
+    host.activityResultRegistry.dispatchResult(launchRequestCode, Activity.RESULT_CANCELED, null)
+    assertThat(cancellations.map { it.code }).containsExactly(LoginClient.Result.Code.CANCEL)
+    assertThat(appEvents()).containsExactly("cancel")
+    assertThat(HttpsLoginAttempt.read(generation)).isNull()
+    rejectHttps(lateUrl)
+  }
+
+  @Test
+  fun `receiver reservation wins over empty child results before host dispatch`() {
+    for (native in listOf(false, true)) {
+      AccessToken.setCurrentAccessToken(null)
+      arm(native = native)
+      val results = trackCompletions()
+      val forward = reserveDelivery("access_token=synthetic&signed_request=x.eyJ1c2VyX2lkIjoiMTIzNCJ9")
+      assertThat(HttpsLoginAttempt.read(generation)?.phase).isEqualTo(HttpsLoginAttempt.Phase.DELIVERED)
+      if (native) shadowOf(host).receiveResult(launch, Activity.RESULT_CANCELED, null)
+      else fragment.onActivityResult(1, Activity.RESULT_CANCELED, null)
+      assertThat(results).isEmpty()
+      acceptReservedDelivery(forward)
+      assertThat(results.map { it.code }).containsExactly(LoginClient.Result.Code.SUCCESS)
+      assertThat(appEvents()).containsExactly("success")
+    }
+  }
+
+  @Test
+  fun `late native result cannot affect same-host CCT fallback or its next handler`() {
+    arm(native = true)
+    val oldLaunch = launch
+    val nativeCode = launchRequestCode
+    val oldGeneration = generation
+    val fallback = CustomTabLoginMethodHandler(client)
+    val next = mock<LoginMethodHandler>()
+    whenever(next.nameForLogging).thenReturn("next")
+    whenever(next.tryAuthorize(request)).thenReturn(1)
+    client.handlersToTry = arrayOf(handler, fallback, next)
+    shadowOf(host).receiveResult(oldLaunch, Activity.RESULT_OK, Intent().putExtra("error", "logged_out"))
+    handler = fallback
+    launch = shadowOf(host).nextStartedActivityForResult.intent
+    generation = checkNotNull(client.httpsRedirectGeneration)
+    assertThat(generation).isNotEqualTo(oldGeneration)
+
+    assertThat(host.activityResultRegistry.dispatchResult(nativeCode, Activity.RESULT_CANCELED, null)).isTrue()
+    assertThat(HttpsLoginAttempt.read(generation)?.phase).isEqualTo(HttpsLoginAttempt.Phase.WAITING)
     assertThat(host.isFinishing).isFalse()
-    deliver()
-    assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.SUCCESS)
-    assertThat(outcome().token?.source).isEqualTo(com.facebook.AccessTokenSource.FACEBOOK_APPLICATION_WEB)
+
+    // A bound no-browser result still skips CCT rather than cancelling the login.
+    fragment.onActivityResult(1, Activity.RESULT_CANCELED,
+        Intent().putExtra(CustomTabMainActivity.NO_ACTIVITY_EXCEPTION, true))
+    assertThat(client.getCurrentHandler()).isSameAs(next)
+    assertThat(client.httpsRedirectGeneration).isNull()
+    assertThat(host.activityResultRegistry.dispatchResult(nativeCode, Activity.RESULT_CANCELED, null)).isTrue()
+    assertThat(host.isFinishing).isFalse()
+    assertThat(client.pendingRequest).isSameAs(request)
   }
 
   @Test
@@ -625,7 +786,7 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
   fun `expired or lost process metadata cannot complete and ordinary CCT cancellation stays ordinary`() {
     arm()
     HttpsLoginAttempt.resetForTests() // Only a live process may own the ingress.
-    client.onActivityResult(1, Activity.RESULT_CANCELED, null)
+    fragment.onActivityResult(1, Activity.RESULT_CANCELED, null)
     assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.CANCEL)
     arm(https = false)
     assertThat(client.httpsRedirectGeneration).isNull()

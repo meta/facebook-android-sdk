@@ -123,6 +123,15 @@ internal object HttpsLoginAttempt {
     return true
   }
 
+  /** An empty child cancellation can win only before an HTTPS result is reserved. */
+  @Synchronized
+  fun clearIfWaiting(generation: String): Boolean {
+    val record = read(generation) ?: return false
+    if (record.phase != Phase.WAITING) return false
+    pending = null
+    return true
+  }
+
   @Synchronized
   fun clear(generation: String?) {
     if (generation != null && pending?.generation == generation) pending = null

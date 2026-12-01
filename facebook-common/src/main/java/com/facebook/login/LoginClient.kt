@@ -204,43 +204,61 @@ open class LoginClient : Parcelable {
     currentHandler = index
   }
 
-  fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+  fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean =
+      handleActivityResult(requestCode, resultCode, data, null)
+
+  internal fun onHttpsActivityResult(
+      generation: String, requestCode: Int, resultCode: Int, data: Intent?
+  ): Boolean = handleActivityResult(requestCode, resultCode, data, generation)
+
+  private fun handleActivityResult(
+      requestCode: Int, resultCode: Int, data: Intent?, launchGeneration: String?
+  ): Boolean {
+    if (launchGeneration != httpsRedirectGeneration) return false
+    val currentHandler = getCurrentHandler()
+    val record = if (launchGeneration != null) {
+      if (currentHandler == null || currentHandler.httpsRedirectGeneration != launchGeneration) {
+        return false
+      }
+      val expectedCode = if (currentHandler is CustomTabLoginMethodHandler) {
+        CustomTabLoginMethodHandler.CUSTOM_TAB_REQUEST_CODE
+      } else getLoginRequestCode()
+      if (requestCode != expectedCode) return false
+      val currentRecord = HttpsLoginAttempt.read(launchGeneration)
+      if (currentRecord == null) {
+        cancelHttpsRedirect(launchGeneration)
+        return true
+      }
+      if (!isHttpsCurrent(currentHandler, launchGeneration)) return false
+      currentRecord
+    } else null
+
     numActivitiesReturned++
     if (pendingRequest != null) {
-      if (data != null) {
-        // If CustomTabs throws ActivityNotFoundException, then we would eventually return here.
-        // In that case, we should treat that as tryAuthorize and try the next handler
-        val hasNoBrowserException =
-            data.getBooleanExtra(CustomTabMainActivity.NO_ACTIVITY_EXCEPTION, false)
-        if (hasNoBrowserException) {
-          tryNextHandler()
-          return false
-        }
+      if (record != null && record.phase != HttpsLoginAttempt.Phase.WAITING) return true
+      if (data?.getBooleanExtra(CustomTabMainActivity.NO_ACTIVITY_EXCEPTION, false) == true) {
+        // A missing browser skips the handler, rather than cancelling the login.
+        tryNextHandler()
+        return false
       }
-      val currentHandler = getCurrentHandler()
-      val generation = httpsRedirectGeneration
-      if (generation != null && currentHandler != null) {
-        val expectedCode = if (currentHandler is CustomTabLoginMethodHandler) 1 else getLoginRequestCode()
-        if (requestCode != expectedCode) return false
-        if (!isHttpsCurrent(currentHandler, generation)) {
-          cancelHttpsRedirect(generation)
-          return true
-        }
-        val record = HttpsLoginAttempt.read(generation) ?: return true
-        if (record.phase != HttpsLoginAttempt.Phase.WAITING) return true
-        if (currentHandler is CustomTabLoginMethodHandler) {
-          // Never accept a legacy URL for an armed HTTPS launch, even if it has the challenge.
-          val url = data?.getStringExtra(CustomTabMainActivity.EXTRA_URL)
-          val delivery = HttpsLoginAttempt.receive(Intent.ACTION_VIEW, url, record.appId)
-          if (delivery != null) onHttpsRedirect(generation, delivery.values)
-          return true // Resume/child teardown is ambiguous; explicit Cancel owns cancellation.
-        }
-        // Native teardown/Back without OAuth result fields is pending in this scoped proof.
+      if (record != null) {
+        val url = data?.getStringExtra(CustomTabMainActivity.EXTRA_URL)
         val extras = data?.extras
         val hasOutcome = listOf("access_token", "code", "error", "error_type", "error_code",
             "error_message", "error_description").any { extras?.containsKey(it) == true }
-        if (!hasOutcome) return true
-        if (!HttpsLoginAttempt.startNativeResult(generation)) return true
+        if (resultCode == Activity.RESULT_CANCELED && url == null && !hasOutcome) {
+          if (HttpsLoginAttempt.clearIfWaiting(record.generation)) {
+            cancelHttpsRedirect(record.generation)
+          }
+          return true
+        }
+        if (currentHandler is CustomTabLoginMethodHandler) {
+          // Never accept a legacy URL for an armed HTTPS launch, even if it has the challenge.
+          val delivery = HttpsLoginAttempt.receive(Intent.ACTION_VIEW, url, record.appId)
+          if (delivery != null) onHttpsRedirect(record.generation, delivery.values)
+          return true
+        }
+        if (!hasOutcome || !HttpsLoginAttempt.startNativeResult(record.generation)) return true
       }
       if ((currentHandler != null) &&
           (!currentHandler.shouldKeepTrackOfMultipleIntents() ||

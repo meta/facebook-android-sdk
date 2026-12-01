@@ -104,9 +104,12 @@ class CustomTabLoginMethodHandler : WebLoginMethodHandler {
     }
     armHttpsRedirect(request, parameters.getString(ServerProtocol.DIALOG_PARAM_REDIRECT_URI),
         parameters.getString(ServerProtocol.DIALOG_PARAM_STATE))
+    val fragment = loginClient.fragment
+    // Supported SDK login hosts install LoginFragment (including compatible subclasses).
+    (fragment as? LoginFragment)?.bindHttpsCctLaunch(httpsRedirectGeneration)
     try {
       @Suppress("DEPRECATION")
-      loginClient.fragment?.startActivityForResult(intent, CUSTOM_TAB_REQUEST_CODE)
+      fragment?.startActivityForResult(intent, CUSTOM_TAB_REQUEST_CODE)
     } catch (error: RuntimeException) {
       loginClient.clearHttpsRedirect()
       throw error
@@ -316,7 +319,7 @@ class CustomTabLoginMethodHandler : WebLoginMethodHandler {
   }
 
   companion object {
-    private const val CUSTOM_TAB_REQUEST_CODE = 1
+    internal const val CUSTOM_TAB_REQUEST_CODE = 1
     private const val CHALLENGE_LENGTH = 20
     private const val API_EC_DIALOG_CANCEL = 4201
     const val OAUTH_DIALOG = "oauth"

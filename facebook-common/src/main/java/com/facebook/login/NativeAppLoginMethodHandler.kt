@@ -224,6 +224,7 @@ abstract class NativeAppLoginMethodHandler : LoginMethodHandler {
     val request = loginClient.pendingRequest ?: return false
     armHttpsRedirect(request, intent.getStringExtra("https_redirect_uri"),
         intent.getStringExtra("state"))
+    loginFragment.bindHttpsNativeLaunch(httpsRedirectGeneration)
     try {
       loginFragment.launcher.launch(intent)
     } catch (error: RuntimeException) {

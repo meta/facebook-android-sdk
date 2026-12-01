@@ -26,6 +26,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.LayoutRes
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.facebook.common.R
 import com.facebook.internal.login.HttpsLoginAttempt
 
@@ -42,6 +44,22 @@ open class LoginFragment : Fragment() {
     private set
   lateinit var launcher: ActivityResultLauncher<Intent>
     private set
+
+  // The legacy CCT result and the native launcher are distinct channels. Each is launched at
+  // most once per login host; keep its original binding through fallback and recreation.
+  private var httpsCctLaunchGeneration: String? = null
+  private var httpsNativeLaunchGeneration: String? = null
+  private var nativeResultHost: FragmentActivity? = null
+  // One trusted native result and its original launch binding; never saved across process death.
+  private var deferredNativeResult: Pair<String?, ActivityResult>? = null
+
+  internal fun bindHttpsCctLaunch(generation: String?) {
+    httpsCctLaunchGeneration = generation
+  }
+
+  internal fun bindHttpsNativeLaunch(generation: String?) {
+    httpsNativeLaunchGeneration = generation
+  }
 
   private var progressBar: View? = null
   private val httpsHandler = Handler(Looper.getMainLooper())
@@ -104,23 +122,60 @@ open class LoginFragment : Fragment() {
         request = bundle.getParcelable(EXTRA_REQUEST)
       }
     }
-
-    launcher =
-        registerForActivityResult(
-            ActivityResultContracts.StartActivityForResult(),
-            getLoginMethodHandlerCallback(activity))
   }
 
-  private fun getLoginMethodHandlerCallback(activity: FragmentActivity): (ActivityResult) -> Unit =
-      { result: ActivityResult ->
-        if (result.resultCode == Activity.RESULT_OK || loginClient.httpsRedirectGeneration != null) {
-          loginClient.onActivityResult(
-              LoginClient.getLoginRequestCode(), result.resultCode, result.data)
-          showHttpsPending()
-        } else {
-          activity.finish()
-        }
+  override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
+    super.onViewCreated(view, savedInstanceState)
+    val host = activity ?: return
+    // Register once per host after registry restoration. AndroidX 1.2.0 view-owner unregister
+    // drops pending results and request-code mappings, so registration must outlive the view.
+    if (nativeResultHost !== host) {
+      launcher = host.activityResultRegistry.register(
+          NATIVE_LOGIN_RESULT_KEY, ActivityResultContracts.StartActivityForResult(), ::onNativeResult)
+      nativeResultHost = host
+    }
+    viewLifecycleOwner.lifecycle.addObserver(LifecycleEventObserver { _, event ->
+      if (event == Lifecycle.Event.ON_START) {
+        val pending = deferredNativeResult
+        deferredNativeResult = null
+        pending?.let { deliverNativeResult(it.first, it.second) }
       }
+    })
+  }
+
+  override fun onDetach() {
+    if (nativeResultHost != null) launcher.unregister()
+    nativeResultHost = null
+    super.onDetach()
+  }
+
+  private fun onNativeResult(result: ActivityResult) {
+    val generation = httpsNativeLaunchGeneration
+    if (!isAdded || viewLifecycleOwnerLiveData.value?.lifecycle?.currentState
+        ?.isAtLeast(Lifecycle.State.STARTED) != true) {
+      if (deferredNativeResult == null) deferredNativeResult = generation to result
+      return
+    }
+    deliverNativeResult(generation, result)
+  }
+
+  private fun deliverNativeResult(generation: String?, result: ActivityResult) {
+    if (generation != null) {
+      onBoundHttpsResult(generation, LoginClient.getLoginRequestCode(), result.resultCode, result.data)
+    } else if (loginClient.httpsRedirectGeneration == null) {
+      if (result.resultCode == Activity.RESULT_OK) {
+        loginClient.onActivityResult(LoginClient.getLoginRequestCode(), result.resultCode, result.data)
+      } else {
+        activity?.finish()
+      }
+    }
+  }
+
+  private fun onBoundHttpsResult(generation: String, requestCode: Int, resultCode: Int, data: Intent?) {
+    if (generation != loginClient.httpsRedirectGeneration) return
+    loginClient.onHttpsActivityResult(generation, requestCode, resultCode, data)
+    showHttpsPending()
+  }
 
   protected open fun createLoginClient(): LoginClient {
     return LoginClient(this)
@@ -134,6 +189,7 @@ open class LoginFragment : Fragment() {
   }
 
   override fun onDestroy() {
+    deferredNativeResult = null
     httpsHandler.removeCallbacksAndMessages(null)
     loginClient.cancelCurrentHandler()
     super.onDestroy()
@@ -225,8 +281,12 @@ open class LoginFragment : Fragment() {
   @Suppress("DEPRECATION")
   override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
     super.onActivityResult(requestCode, resultCode, data)
-    loginClient.onActivityResult(requestCode, resultCode, data)
-    showHttpsPending()
+    val generation = httpsCctLaunchGeneration
+    if (generation != null && requestCode == CustomTabLoginMethodHandler.CUSTOM_TAB_REQUEST_CODE) {
+      onBoundHttpsResult(generation, requestCode, resultCode, data)
+    } else if (loginClient.httpsRedirectGeneration == null) {
+      loginClient.onActivityResult(requestCode, resultCode, data)
+    }
   }
 
   override fun onSaveInstanceState(outState: Bundle) {
@@ -261,5 +321,6 @@ open class LoginFragment : Fragment() {
     private const val NULL_CALLING_PKG_ERROR_MSG =
         "Cannot call LoginFragment with a null calling package. This can occur if the launchMode of the caller is singleInstance."
     private const val SAVED_LOGIN_CLIENT = "loginClient"
+    private const val NATIVE_LOGIN_RESULT_KEY = "com.facebook.LoginFragment:NativeLoginResult"
   }
 }
