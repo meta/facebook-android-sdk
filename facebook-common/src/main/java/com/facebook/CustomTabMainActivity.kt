@@ -30,6 +30,7 @@ import com.facebook.internal.Utility.parseUrlQueryString
 import com.facebook.login.AndroidLvaAttemptRecord
 import com.facebook.login.AndroidLvaCallbackCheck
 import com.facebook.login.AndroidLvaPendingScreen
+import com.facebook.login.CustomTabLoginMethodHandler
 import com.facebook.login.LoginTargetApp
 import com.facebook.login.LoginTargetApp.Companion.fromString
 
@@ -199,7 +200,16 @@ class CustomTabMainActivity : Activity() {
           LoginTargetApp.INSTAGRAM -> InstagramCustomTab(action, parameters)
           else -> CustomTab(action, parameters)
         }
-    return customTab.openCustomTab(this, chromePackage, sendToExternalDefaultHandler)
+    val redirectUri = parameters?.getString(ServerProtocol.DIALOG_PARAM_REDIRECT_URI)
+    val isHttpsOAuth =
+        targetApp == LoginTargetApp.FACEBOOK &&
+            action == CustomTabLoginMethodHandler.OAUTH_DIALOG &&
+            redirectUri != null &&
+            Uri.parse(redirectUri).scheme == "https"
+    return customTab.openCustomTab(
+        this,
+        chromePackage,
+        sendToExternalDefaultHandler = sendToExternalDefaultHandler || isHttpsOAuth)
   }
 
   /**
