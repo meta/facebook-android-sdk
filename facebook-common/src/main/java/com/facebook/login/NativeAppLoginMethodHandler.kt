@@ -25,11 +25,33 @@ import com.facebook.internal.ServerProtocol.getErrorConnectionFailure
 import com.facebook.internal.ServerProtocol.getErrorsProxyAuthDisabled
 import com.facebook.internal.ServerProtocol.getErrorsUserCanceled
 import com.facebook.internal.Utility.isNullOrEmpty
+import java.util.UUID
+import org.json.JSONObject
 
 @VisibleForTesting(otherwise = VisibleForTesting.PACKAGE_PRIVATE)
 abstract class NativeAppLoginMethodHandler : LoginMethodHandler {
-  internal constructor(loginClient: LoginClient) : super(loginClient)
-  internal constructor(source: Parcel) : super(source)
+  private val httpsChallenge: String
+
+  internal constructor(loginClient: LoginClient) : super(loginClient) {
+    httpsChallenge = UUID.randomUUID().toString()
+  }
+  internal constructor(source: Parcel) : super(source) {
+    httpsChallenge = source.readString() ?: ""
+  }
+
+  override fun putChallengeParam(param: JSONObject) {
+    // Ordinary native state is unchanged. HTTPS needs a nonce independent of overrideable logger IDs.
+    val request = loginClient.pendingRequest
+    if (request != null && !request.isInstagramLogin &&
+        request.applicationId == FacebookSdk.getApplicationId() && supportsHttpsRedirect(request.redirectURI)) {
+      param.put(LoginLogger.EVENT_PARAM_CHALLENGE, httpsChallenge)
+    }
+  }
+
+  override fun writeToParcel(dest: Parcel, flags: Int) {
+    super.writeToParcel(dest, flags)
+    dest.writeString(httpsChallenge)
+  }
 
   /**
    * handle the success response from the initial request when user confirms on GDP
@@ -43,22 +65,31 @@ abstract class NativeAppLoginMethodHandler : LoginMethodHandler {
       getExecutor().execute {
         try {
           val processedExtras = processCodeExchange(request, extras)
-          handleResultOk(request, processedExtras)
+          val generation = httpsRedirectGeneration
+          if (generation != null) loginClient.withHttpsAttempt(this, generation) {
+            handleResultOk(request, processedExtras)
+          } else handleResultOk(request, processedExtras)
         } catch (ex: FacebookServiceException) {
           val requestError = ex.requestError
-          handleResultError(
-              request,
-              requestError.errorType,
-              requestError.errorMessage,
-              requestError.errorCode.toString())
+          finishCurrentResponse {
+            handleResultError(
+                request, requestError.errorType, requestError.errorMessage,
+                requestError.errorCode.toString())
+          }
         } catch (ex: FacebookException) {
-          handleResultError(request, null, ex.message, null)
+          finishCurrentResponse { handleResultError(request, null, ex.message, null) }
         }
       }
     } else {
       // Lightweight Login will go through this flow
       handleResultOk(request, extras)
     }
+  }
+
+  private fun finishCurrentResponse(action: () -> Unit) {
+    val generation = httpsRedirectGeneration
+    if (generation != null) loginClient.withHttpsAttempt(this, generation, action)
+    else action()
   }
 
   abstract override fun tryAuthorize(request: LoginClient.Request): Int
@@ -102,10 +133,25 @@ abstract class NativeAppLoginMethodHandler : LoginMethodHandler {
   }
 
   private fun completeLogin(outcome: LoginClient.Result?) {
-    if (outcome != null) {
-      loginClient.completeAndValidate(outcome)
+    val generation = httpsRedirectGeneration
+    val finish: () -> Unit = {
+      if (outcome != null) loginClient.completeAndValidate(outcome)
+      else loginClient.tryNextHandler()
+    }
+    if (generation != null) loginClient.withHttpsAttempt(this, generation) { finish() }
+    else finish()
+  }
+
+  internal override fun onHttpsRedirect(request: LoginClient.Request, values: Bundle) {
+    val error = getError(values)
+    val errorCode = values.getString("error_code")
+    val errorMessage = getErrorMessage(values) ?: values.getString("error_msg")
+    if (errorCode == "4201") {
+      completeLogin(LoginClient.Result.createCancelResult(request, null))
+    } else if (error == null && errorCode == null && errorMessage == null) {
+      processSuccessResponse(request, values)
     } else {
-      loginClient.tryNextHandler()
+      handleResultError(request, error, errorMessage, errorCode)
     }
   }
 
@@ -133,6 +179,10 @@ abstract class NativeAppLoginMethodHandler : LoginMethodHandler {
           createAccessTokenFromWebBundle(
               request.permissions, extras, tokenSource, request.applicationId)
       val authenticationToken = createAuthenticationTokenFromWebBundle(extras, request.nonce)
+      if (httpsRedirectGeneration != null && token == null) {
+        completeLogin(LoginClient.Result.createErrorResult(request, null, "No access token in HTTPS result"))
+        return
+      }
       completeLogin(
           LoginClient.Result.createCompositeTokenResult(request, token, authenticationToken))
     } catch (ex: FacebookException) {
@@ -170,8 +220,16 @@ abstract class NativeAppLoginMethodHandler : LoginMethodHandler {
       return false
     }
 
-    val loginFragment = loginClient.fragment as? LoginFragment
-    loginFragment?.launcher?.launch(intent) ?: return false
+    val loginFragment = loginClient.fragment as? LoginFragment ?: return false
+    val request = loginClient.pendingRequest ?: return false
+    armHttpsRedirect(request, intent.getStringExtra("https_redirect_uri"),
+        intent.getStringExtra("state"))
+    try {
+      loginFragment.launcher.launch(intent)
+    } catch (error: RuntimeException) {
+      loginClient.clearHttpsRedirect()
+      throw error
+    }
 
     return true
   }

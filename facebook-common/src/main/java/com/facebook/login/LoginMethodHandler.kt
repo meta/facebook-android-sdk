@@ -29,6 +29,8 @@ import com.facebook.internal.Utility.getBundleLongAsDate
 import com.facebook.internal.Utility.isNullOrEmpty
 import com.facebook.internal.Utility.readStringMapFromParcel
 import com.facebook.internal.Utility.writeStringMapToParcel
+import com.facebook.internal.login.HttpsLoginAttempt
+import com.facebook.internal.login.HttpsLoginRedirectActivity
 import com.facebook.login.PKCEUtil.createCodeExchangeRequest
 import java.io.UnsupportedEncodingException
 import java.util.Date
@@ -60,10 +62,39 @@ abstract class LoginMethodHandler : Parcelable {
    */
   protected constructor(source: Parcel) {
     methodLoggingExtras = readStringMapFromParcel(source)?.toMutableMap()
+    httpsRedirectGeneration = source.readString()
   }
+
+  internal var httpsRedirectGeneration: String? = null
+    private set
 
   abstract fun tryAuthorize(request: LoginClient.Request): Int
   open fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean = false
+  internal open fun onHttpsRedirect(request: LoginClient.Request, values: Bundle) = Unit
+
+  /** Opt in only when this app explicitly registers the SDK-owned HTTPS receiver. */
+  protected fun armHttpsRedirect(request: LoginClient.Request, callback: String?, state: String?) {
+    val activity = loginClient.activity ?: return
+    if (!HttpsLoginAttempt.isHttps(callback) || request.isInstagramLogin ||
+        callback != request.redirectURI || state == null ||
+        request.applicationId != FacebookSdk.getApplicationId()) return
+    if (!supportsHttpsRedirect(callback)) return
+    val generation = HttpsLoginAttempt.arm(request.authId, request.applicationId,
+        callback!!, state, activity.componentName) ?: return
+    httpsRedirectGeneration = generation
+    loginClient.setHttpsRedirectGeneration(generation, request)
+  }
+
+  protected fun supportsHttpsRedirect(callback: String?): Boolean {
+    val activity = loginClient.activity ?: return false
+    if (!HttpsLoginAttempt.isHttps(callback)) return false
+    val receiver = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(callback))
+        .setPackage(activity.packageName)
+    return activity.packageManager.queryIntentActivities(receiver, 0).any {
+      it.activityInfo?.name == HttpsLoginRedirectActivity::class.java.name &&
+          it.activityInfo?.packageName == activity.packageName
+    }
+  }
 
   open fun needsInternetPermission(): Boolean = false
 
@@ -105,6 +136,17 @@ abstract class LoginMethodHandler : Parcelable {
     logger.logEventImplicitly(AnalyticsEvents.EVENT_WEB_LOGIN_COMPLETE, null, parameters)
   }
 
+  internal fun codeExchangeRedirectUri(): String {
+    val generation = httpsRedirectGeneration ?: return getRedirectUrl()
+    val record = HttpsLoginAttempt.read(generation)
+        ?: throw FacebookException("HTTPS login attempt expired")
+    if (!loginClient.isHttpsRequestCurrent(this, generation) ||
+        record.phase != HttpsLoginAttempt.Phase.PROCESSING) {
+      throw FacebookException("HTTPS login attempt is no longer current")
+    }
+    return record.callback
+  }
+
   /**
    * Process the code exchange for access_token and id_token and add them to Bundle
    * @param request The original request
@@ -122,10 +164,11 @@ abstract class LoginMethodHandler : Parcelable {
       throw FacebookException("No code param found from the request")
     }
 
-    // PKCE code exchange step for access_token and authentication_token
+    // The callback used to obtain an HTTPS code must also be used to exchange it.
+    val redirect = codeExchangeRedirectUri()
     val codeExchangeRequest =
         code?.let {
-          createCodeExchangeRequest(it, this.getRedirectUrl(), request.codeVerifier ?: "")
+          createCodeExchangeRequest(it, redirect, request.codeVerifier ?: "")
         }
             ?: throw FacebookException("Failed to create code exchange request")
 
@@ -159,6 +202,7 @@ abstract class LoginMethodHandler : Parcelable {
 
   override fun writeToParcel(dest: Parcel, flags: Int) {
     writeStringMapToParcel(dest, methodLoggingExtras)
+    dest.writeString(httpsRedirectGeneration)
   }
 
   open fun shouldKeepTrackOfMultipleIntents(): Boolean = false
@@ -321,6 +365,7 @@ abstract class LoginMethodHandler : Parcelable {
           return jsonObject.getString("user_id")
         }
       } catch (ex: UnsupportedEncodingException) {} catch (ex: JSONException) {}
+      catch (ex: IllegalArgumentException) {} // Malformed Base64 is a failed SDK result, not a crash.
       throw FacebookException(NO_USER_ID_ERROR_MESSAGE)
     }
   }

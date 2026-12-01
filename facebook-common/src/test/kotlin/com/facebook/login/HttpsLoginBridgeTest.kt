@@ -1,0 +1,615 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * All rights reserved.
+ *
+ * This source code is licensed under the license found in the
+ * LICENSE file in the root directory of this source tree.
+ */
+
+package com.facebook.login
+
+import android.app.Activity
+import android.app.Application
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.res.Configuration
+import android.content.pm.ActivityInfo
+import android.content.pm.ResolveInfo
+import android.net.Uri
+import android.os.Bundle
+import android.os.Looper
+import androidx.fragment.app.Fragment
+import androidx.test.core.app.ApplicationProvider
+import com.facebook.AccessToken
+import com.facebook.CallbackManager
+import com.facebook.CustomTabActivity
+import com.facebook.CustomTabMainActivity
+import com.facebook.FacebookActivity
+import com.facebook.FacebookCallback
+import com.facebook.FacebookSdk
+import com.facebook.FacebookTestCase
+import com.facebook.common.R
+import com.facebook.internal.login.HttpsLoginAttempt
+import com.facebook.internal.login.HttpsLoginRedirectActivity
+import com.facebook.internal.login.HttpsLoginProviderTestHelper
+import java.net.URLEncoder
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import org.assertj.core.api.Assertions.assertThat
+import org.junit.After
+import org.junit.Before
+import org.junit.Test
+import org.mockito.kotlin.mock
+import org.robolectric.Robolectric
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLooper
+
+/** Real SDK handlers and Fragment/Activity envelopes; all values are synthetic, with no startup/network. */
+@Config(application = Application::class, shadows = [HttpsLoginProviderTestHelper::class])
+class HttpsLoginBridgeTest : FacebookTestCase() {
+  class ProbeClient(fragment: Fragment) : LoginClient(fragment) {
+    fun install(request: Request, handler: LoginMethodHandler) {
+      pendingRequest = request
+      handlersToTry = arrayOf(handler)
+      setCurrentHandlerIndex(0)
+    }
+  }
+
+  class ProbeFragment : LoginFragment() {
+    override fun createLoginClient(): LoginClient = ProbeClient(this)
+  }
+
+  class Host : FacebookActivity() {
+    override fun getFragment(): Fragment {
+      supportFragmentManager.findFragmentByTag("test-login")?.let { return it }
+      val fragment = ProbeFragment()
+      @Suppress("DEPRECATION")
+      fragment.retainInstance = true // Match the real FacebookActivity host across recreation.
+      supportFragmentManager.beginTransaction()
+          .add(R.id.com_facebook_fragment_container, fragment, "test-login").commitNow()
+      return fragment
+    }
+  }
+
+  /** Replaces only exchange transport; the native result/token factories remain real. */
+  class ControlledCodeExchangeHandler(client: LoginClient) : NativeAppLoginMethodHandler(client) {
+    override val nameForLogging = "katana_proxy_auth"
+    val exchangeEntered = CountDownLatch(1)
+    val releaseExchange = CountDownLatch(1)
+    var exchangeRedirect: String? = null
+    var processedResults = 0
+
+    override fun tryAuthorize(request: LoginClient.Request): Int {
+      val intent = Intent().setClassName("com.facebook.katana", "com.facebook.katana.ProxyAuth")
+          .putExtra("https_redirect_uri", request.redirectURI)
+          .putExtra("state", getClientState(request.authId))
+      return if (tryIntent(intent, LoginClient.getLoginRequestCode())) 1 else 0
+    }
+
+    override fun processCodeExchange(request: LoginClient.Request, values: Bundle): Bundle {
+      exchangeRedirect = codeExchangeRedirectUri() // Real preflight before the fake transport blocks.
+      exchangeEntered.countDown()
+      check(releaseExchange.await(5, TimeUnit.SECONDS)) { "Synthetic exchange was not released" }
+      return Bundle(values).apply {
+        putString("access_token", "exchanged-synthetic")
+        putString("signed_request", "x.eyJ1c2VyX2lkIjoiMTIzNCJ9")
+      }
+    }
+
+    override fun handleResultOk(request: LoginClient.Request, extras: Bundle) {
+      processedResults++
+      super.handleResultOk(request, extras)
+    }
+
+    override fun describeContents(): Int = 0
+  }
+
+  private val callback = "https://example.com/login/callback"
+  private val oldFields = mutableMapOf<String, Any?>()
+  private var oldInitialized = false
+  private var oldPrefetch = false
+  private var oldToken: AccessToken? = null
+  private var oldUserSettingsInitialized = false
+  private var oldAutoLogValue: Any? = null
+  private var oldManagerLogger: Any? = null
+  private val managerLoggerClass = Class.forName("com.facebook.login.LoginManager\$LoginLoggerHolder")
+  private val userSettingsClass = Class.forName("com.facebook.UserSettingsManager")
+  private val work = mutableListOf<Runnable>()
+  private val controllers = mutableListOf<ActivityController<Host>>()
+  private lateinit var host: Host
+  private lateinit var fragment: ProbeFragment
+  private lateinit var client: ProbeClient
+  private lateinit var request: LoginClient.Request
+  private lateinit var handler: LoginMethodHandler
+  private lateinit var launch: Intent
+  private lateinit var generation: String
+
+  @Before
+  fun initializeSyntheticSdk() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    for ((name, value) in mapOf("applicationContext" to context,
+        "applicationId" to AuthenticationTokenTestUtil.APP_ID,
+        "executor" to Executor { work.add(it) })) {
+      val field = FacebookSdk::class.java.getDeclaredField(name).apply { isAccessible = true }
+      oldFields[name] = field.get(null)
+      field.set(null, value)
+    }
+    val initialized = FacebookSdk::class.java.getDeclaredField("sdkInitialized")
+        .apply { isAccessible = true }.get(null) as AtomicBoolean
+    oldInitialized = initialized.getAndSet(true)
+    oldPrefetch = FacebookSdk.hasCustomTabsPrefetching
+    FacebookSdk.hasCustomTabsPrefetching = false
+    // Bypass only startup in the synthetic fixture, not token/JWT factories or grants.
+    val settingsInitialized = userSettingsClass.getDeclaredField("isInitialized")
+        .apply { isAccessible = true }.get(null) as AtomicBoolean
+    oldUserSettingsInitialized = settingsInitialized.getAndSet(true)
+    val autoLog = userSettingsClass.getDeclaredField("autoLogAppEventsEnabledLocally")
+        .apply { isAccessible = true }.get(null)
+    val autoLogValue = autoLog.javaClass.getDeclaredField("value").apply { isAccessible = true }
+    oldAutoLogValue = autoLogValue.get(autoLog)
+    autoLogValue.set(autoLog, false)
+    val managerLogger = managerLoggerClass.getDeclaredField("logger").apply { isAccessible = true }
+    oldManagerLogger = managerLogger.get(null)
+    managerLogger.set(null, mock<LoginLogger>())
+    oldToken = AccessToken.getCurrentAccessToken()
+    AccessToken.setCurrentAccessToken(null)
+    work.clear()
+    HttpsLoginAttempt.resetForTests()
+    resolve(Intent(Intent.ACTION_VIEW, Uri.parse(callback)).setPackage(context.packageName),
+        HttpsLoginRedirectActivity::class.java.name, context.packageName)
+    resolve(Intent(Intent.ACTION_VIEW, Uri.parse("fb${AuthenticationTokenTestUtil.APP_ID}://authorize/")),
+        CustomTabActivity::class.java.name, context.packageName)
+    resolve(Intent(Intent.ACTION_VIEW, Uri.parse("fbconnect://cct.${context.packageName}")),
+        CustomTabActivity::class.java.name, context.packageName)
+    resolve(Intent().setClassName("com.facebook.katana", "com.facebook.katana.ProxyAuth"),
+        "com.facebook.katana.ProxyAuth", "com.facebook.katana")
+  }
+
+  private fun resolve(intent: Intent, name: String, pkg: String) {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    shadowOf(context.packageManager).addResolveInfoForIntent(intent, ResolveInfo().apply {
+      isDefault = true
+      activityInfo = ActivityInfo().apply { this.name = name; packageName = pkg; exported = true }
+    })
+  }
+
+  @After
+  fun restore() {
+    // A cold-host test may deliberately turn this off; restore fixture mode before cache cleanup.
+    (FacebookSdk::class.java.getDeclaredField("sdkInitialized").apply { isAccessible = true }
+        .get(null) as AtomicBoolean).set(true)
+    controllers.forEach { it.destroy() }
+    HttpsLoginAttempt.resetForTests()
+    AccessToken.setCurrentAccessToken(oldToken)
+    managerLoggerClass.getDeclaredField("logger").apply { isAccessible = true }.set(null, oldManagerLogger)
+    val autoLog = userSettingsClass.getDeclaredField("autoLogAppEventsEnabledLocally")
+        .apply { isAccessible = true }.get(null)
+    autoLog.javaClass.getDeclaredField("value").apply { isAccessible = true }.set(autoLog, oldAutoLogValue)
+    (userSettingsClass.getDeclaredField("isInitialized").apply { isAccessible = true }
+        .get(null) as AtomicBoolean).set(oldUserSettingsInitialized)
+    FacebookSdk.hasCustomTabsPrefetching = oldPrefetch
+    oldFields.forEach { (name, value) ->
+      FacebookSdk::class.java.getDeclaredField(name).apply { isAccessible = true }.set(null, value)
+    }
+    (FacebookSdk::class.java.getDeclaredField("sdkInitialized").apply { isAccessible = true }
+        .get(null) as AtomicBoolean).set(oldInitialized)
+    work.clear() // Never execute Profile/key/token/SDK network work in these framework tests.
+  }
+
+  private fun arm(native: Boolean = false, https: Boolean = true, controlledExchange: Boolean = false) {
+    val controller = Robolectric.buildActivity(Host::class.java, Intent())
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    shadowOf(controller.get()).setCallingActivity(ComponentName(context.packageName, "SyntheticCaller"))
+    controller.create().start()
+    controllers.add(controller)
+    host = controller.get()
+    fragment = host.currentFragment as ProbeFragment
+    client = fragment.loginClient as ProbeClient
+    LoginClient::class.java.getDeclaredField("loginLogger").apply { isAccessible = true }
+        .set(client, mock<LoginLogger>())
+    request = LoginClient.Request(LoginBehavior.NATIVE_WITH_FALLBACK, setOf("public_profile"),
+        DefaultAudience.FRIENDS, "rerequest", AuthenticationTokenTestUtil.APP_ID,
+        "overrideable-logger-id", nonce = UUID.randomUUID().toString(),
+        redirectURI = if (https) callback else null)
+    handler = when {
+      controlledExchange -> ControlledCodeExchangeHandler(client)
+      native -> KatanaProxyLoginMethodHandler(client)
+      else -> CustomTabLoginMethodHandler(client)
+    }
+    client.install(request, handler)
+    assertThat(handler.tryAuthorize(request)).isEqualTo(1)
+    launch = shadowOf(host).nextStartedActivityForResult.intent
+    if (https) generation = checkNotNull(client.httpsRedirectGeneration)
+    work.clear() // Drop queued LVA/gatekeeper refresh; these tests never execute SDK metadata work.
+  }
+
+  private fun state(): String = if (handler is CustomTabLoginMethodHandler) {
+    checkNotNull(launch.getBundleExtra(CustomTabMainActivity.EXTRA_PARAMS)?.getString("state"))
+  } else checkNotNull(launch.getStringExtra("state"))
+
+  private fun raw(fields: String = "access_token=synthetic&signed_request=x.eyJ1c2VyX2lkIjoiMTIzNCJ9") =
+      callback + "?state=" + URLEncoder.encode(state(), "UTF-8") + "&" + fields
+
+  private fun deliver(fields: String = "access_token=synthetic&signed_request=x.eyJ1c2VyX2lkIjoiMTIzNCJ9") {
+    val incoming = Intent(Intent.ACTION_VIEW, Uri.parse(raw(fields)))
+    val receiver = Robolectric.buildActivity(HttpsLoginRedirectActivity::class.java, incoming).create()
+    val forward = shadowOf(receiver.get()).nextStartedActivity
+    assertThat(forward.component).isEqualTo(host.componentName)
+    assertThat(incoming.data).isNull()
+    controllers.last().newIntent(forward)
+    assertThat(forward.extras).isNull()
+    receiver.destroy()
+  }
+
+  @Suppress("DEPRECATION")
+  private fun outcome(): LoginClient.Result =
+      checkNotNull(shadowOf(host).resultIntent.getParcelableExtra(LoginFragment.RESULT_KEY))
+
+  private fun trackCompletions(): MutableList<LoginClient.Result> {
+    val results = mutableListOf<LoginClient.Result>()
+    val original = checkNotNull(client.onCompletedListener)
+    client.onCompletedListener = LoginClient.OnCompletedListener {
+      results.add(it)
+      original.onCompleted(it) // Keep the real Fragment result envelope and host finish.
+    }
+    return results
+  }
+
+  private fun appEvents(): List<String> {
+    val events = mutableListOf<String>()
+    val manager = LoginManager()
+    val callbacks = CallbackManager.Factory.create()
+    manager.registerCallback(callbacks, object : FacebookCallback<LoginResult> {
+      override fun onSuccess(result: LoginResult) { events.add("success") }
+      override fun onCancel() { events.add("cancel") }
+      override fun onError(error: com.facebook.FacebookException) { events.add("error") }
+    })
+    callbacks.onActivityResult(LoginClient.getLoginRequestCode(),
+        shadowOf(host).resultCode, shadowOf(host).resultIntent)
+    return events
+  }
+
+  private fun rejectHttps(url: String) {
+    // Robolectric's started-activity queue is application-wide; discard the earlier login launch.
+    while (shadowOf(host).nextStartedActivity != null) { }
+    val incoming = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+    val receiver = Robolectric.buildActivity(HttpsLoginRedirectActivity::class.java, incoming).create()
+    assertThat(incoming.data).isNull()
+    assertThat(incoming.extras).isNull()
+    assertThat(shadowOf(receiver.get()).nextStartedActivity).isNull()
+    receiver.destroy()
+  }
+
+  @Test
+  fun `successful exchange arriving after cancellation or supersession has no stale effects`() {
+    // The live control proves that the fake transport still uses real native token/result factories.
+    for (transition in listOf("live", "cancel", "supersede")) {
+      AccessToken.setCurrentAccessToken(null)
+      arm(controlledExchange = true)
+      val originalHost = host
+      val originalClient = client
+      val originalRequest = request
+      val originalGeneration = generation
+      val originalResults = trackCompletions()
+      val exchangeHandler = handler as ControlledCodeExchangeHandler
+      deliver("code=synthetic-code")
+      assertThat(work).hasSize(1)
+      val exchange = work.single()
+      work.clear()
+      val failure = AtomicReference<Throwable?>()
+      val worker = Thread {
+        try { exchange.run() } catch (error: Throwable) { failure.set(error) }
+      }
+      var replacementResults: MutableList<LoginClient.Result>? = null
+      worker.start()
+      try {
+        assertThat(exchangeHandler.exchangeEntered.await(5, TimeUnit.SECONDS)).isTrue()
+        assertThat(exchangeHandler.exchangeRedirect).isEqualTo(callback)
+        when (transition) {
+          "cancel" -> originalClient.cancelHttpsRedirect(originalGeneration)
+          "supersede" -> {
+            arm(native = true)
+            replacementResults = trackCompletions()
+            assertThat(generation).isNotEqualTo(originalGeneration)
+          }
+        }
+      } finally {
+        exchangeHandler.releaseExchange.countDown()
+        worker.join(5000)
+      }
+      assertThat(worker.isAlive).isFalse()
+      assertThat(failure.get()).isNull()
+      ShadowLooper.idleMainLooper()
+      if (transition == "live") {
+        assertThat(exchangeHandler.processedResults).isEqualTo(1)
+        assertThat(originalResults).hasSize(1)
+        assertThat(outcome().request).isSameAs(originalRequest)
+        assertThat(outcome().token?.token).isEqualTo("exchanged-synthetic")
+        assertThat(appEvents()).containsExactly("success")
+        assertThat(AccessToken.getCurrentAccessToken()?.token).isEqualTo("exchanged-synthetic")
+      } else {
+        assertThat(exchangeHandler.processedResults).isZero()
+        assertThat(AccessToken.getCurrentAccessToken()).isNull()
+        if (transition == "cancel") {
+          assertThat(originalResults).hasSize(1)
+          assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.CANCEL)
+          assertThat(appEvents()).containsExactly("cancel")
+          assertThat(HttpsLoginAttempt.read(originalGeneration)).isNull()
+        } else {
+          assertThat(originalResults).isEmpty()
+          assertThat(originalHost.isFinishing).isFalse()
+          assertThat(client.pendingRequest).isSameAs(request)
+          assertThat(HttpsLoginAttempt.read(generation)?.phase)
+              .isEqualTo(HttpsLoginAttempt.Phase.WAITING)
+          originalClient.cancelHttpsRedirect(originalGeneration)
+          assertThat(originalResults).hasSize(1)
+          assertThat(HttpsLoginAttempt.read(generation)).isNotNull()
+          deliver()
+          assertThat(checkNotNull(replacementResults)).hasSize(1)
+          assertThat(outcome().request).isSameAs(request)
+          assertThat(appEvents()).containsExactly("success")
+          assertThat(AccessToken.getCurrentAccessToken()?.token).isEqualTo("synthetic")
+        }
+      }
+    }
+  }
+
+  @Test
+  fun `configuration recreation retains the owning client and completes on the new host`() {
+    arm(native = true)
+    val originalHost = host
+    val originalFragment = fragment
+    val originalClient = client
+    val originalRequest = request
+    val results = trackCompletions()
+    val controller = controllers.last()
+    controller.resume().visible()
+    val configuration = Configuration(host.resources.configuration).apply {
+      val nightMode = if (uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES)
+          Configuration.UI_MODE_NIGHT_NO else Configuration.UI_MODE_NIGHT_YES
+      uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or nightMode
+    }
+    controller.configurationChange(configuration)
+    host = controller.get()
+    fragment = host.currentFragment as ProbeFragment
+    client = fragment.loginClient as ProbeClient
+    assertThat(host).isNotSameAs(originalHost)
+    assertThat(fragment).isSameAs(originalFragment)
+    assertThat(client).isSameAs(originalClient)
+    assertThat(client.activity).isSameAs(host)
+    assertThat(client.pendingRequest).isSameAs(originalRequest)
+    assertThat(host.isFinishing).isFalse()
+    assertThat(HttpsLoginAttempt.read(generation)?.phase).isEqualTo(HttpsLoginAttempt.Phase.WAITING)
+    deliver()
+    assertThat(results).hasSize(1)
+    assertThat(host.isFinishing).isTrue()
+    assertThat(outcome().request).isSameAs(originalRequest)
+    assertThat(appEvents()).containsExactly("success")
+    assertThat(AccessToken.getCurrentAccessToken()?.token).isEqualTo("synthetic")
+  }
+
+  @Test
+  fun `native Activity Result and HTTPS receipt produce one outcome in either order`() {
+    for (httpsFirst in listOf(false, true)) {
+      AccessToken.setCurrentAccessToken(null)
+      arm(native = true)
+      val results = trackCompletions()
+      val httpsUrl = raw("access_token=https-synthetic&signed_request=x.eyJ1c2VyX2lkIjoiMTIzNCJ9")
+      val nativeResult = Intent().putExtra("access_token", "native-synthetic")
+          .putExtra("signed_request", "x.eyJ1c2VyX2lkIjoiMTIzNCJ9")
+      if (httpsFirst) {
+        deliver("access_token=https-synthetic&signed_request=x.eyJ1c2VyX2lkIjoiMTIzNCJ9")
+        shadowOf(host).receiveResult(launch, Activity.RESULT_OK, nativeResult)
+      } else {
+        shadowOf(host).receiveResult(launch, Activity.RESULT_OK, nativeResult)
+        rejectHttps(httpsUrl)
+      }
+      assertThat(results).hasSize(1)
+      assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.SUCCESS)
+      val winner = if (httpsFirst) "https-synthetic" else "native-synthetic"
+      assertThat(outcome().token?.token).isEqualTo(winner)
+      assertThat(appEvents()).containsExactly("success")
+      assertThat(AccessToken.getCurrentAccessToken()?.token).isEqualTo(winner)
+      assertThat(HttpsLoginAttempt.read(generation)).isNull()
+    }
+  }
+
+  @Test
+  fun `HTTPS denial or cancellation is terminal and a fresh retry rejects the old callback`() {
+    for (error in listOf("error=access_denied", "error_code=4201")) {
+      AccessToken.setCurrentAccessToken(null)
+      arm()
+      val cancelledGeneration = generation
+      val staleUrl = raw()
+      val cancellations = trackCompletions()
+      deliver(error)
+      assertThat(cancellations).hasSize(1)
+      assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.CANCEL)
+      assertThat(appEvents()).containsExactly("cancel")
+      assertThat(AccessToken.getCurrentAccessToken()).isNull()
+      assertThat(HttpsLoginAttempt.read(cancelledGeneration)).isNull()
+      arm()
+      val retry = trackCompletions()
+      rejectHttps(staleUrl)
+      assertThat(HttpsLoginAttempt.read(generation)?.phase).isEqualTo(HttpsLoginAttempt.Phase.WAITING)
+      deliver()
+      assertThat(retry).hasSize(1)
+      assertThat(outcome().request).isSameAs(request)
+      assertThat(appEvents()).containsExactly("success")
+      assertThat(AccessToken.getCurrentAccessToken()?.token).isEqualTo("synthetic")
+    }
+  }
+
+  @Test
+  fun `CCT teardown before HTTPS receipt still completes through the normal result envelope`() {
+    arm()
+    val tab = Robolectric.buildActivity(CustomTabMainActivity::class.java, launch).create().resume()
+    tab.pause().resume() // Actual ordinary CCT return-without-result sends RESULT_CANCELED.
+    assertThat(shadowOf(tab.get()).resultCode).isEqualTo(Activity.RESULT_CANCELED)
+    fragment.onActivityResult(1, shadowOf(tab.get()).resultCode, shadowOf(tab.get()).resultIntent)
+    assertThat(host.isFinishing).isFalse()
+    deliver()
+    assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.SUCCESS)
+    assertThat(outcome().token?.token).isEqualTo("synthetic")
+    assertThat(outcome().request).isSameAs(request)
+    assertThat(host.isFinishing).isTrue()
+    assertThat(HttpsLoginAttempt.read(generation)).isNull()
+    tab.destroy()
+  }
+
+  @Test
+  fun `native launcher teardown before receipt does not finish the login host`() {
+    arm(native = true)
+    shadowOf(host).receiveResult(launch, Activity.RESULT_CANCELED, null)
+    assertThat(host.isFinishing).isFalse()
+    deliver()
+    assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.SUCCESS)
+    assertThat(outcome().token?.source).isEqualTo(com.facebook.AccessTokenSource.FACEBOOK_APPLICATION_WEB)
+  }
+
+  @Test
+  fun `receipt before child teardown creates only one app callback and updates SDK token cache`() {
+    arm()
+    deliver()
+    val result = shadowOf(host).resultIntent
+    fragment.onActivityResult(1, Activity.RESULT_CANCELED, null)
+    val manager = LoginManager()
+    val callbacks = CallbackManager.Factory.create()
+    var successes = 0
+    manager.registerCallback(callbacks, object : FacebookCallback<LoginResult> {
+      override fun onSuccess(result: LoginResult) { successes++ }
+      override fun onCancel() { throw AssertionError("Unexpected cancel") }
+      override fun onError(error: com.facebook.FacebookException) { throw AssertionError(error) }
+    })
+    callbacks.onActivityResult(LoginClient.getLoginRequestCode(), Activity.RESULT_OK, result)
+    assertThat(successes).isEqualTo(1)
+    assertThat(AccessToken.getCurrentAccessToken()?.token).isEqualTo("synthetic")
+    assertThat(work).isNotEmpty() // Profile work is queued, never sent to a server.
+    assertThat(HttpsLoginAttempt.receive(Intent.ACTION_VIEW, raw(), request.applicationId)).isNull()
+  }
+
+  @Test
+  fun `missing signed request and wrong ID-token nonce remain normal SDK errors`() {
+    arm()
+    deliver("access_token=synthetic")
+    assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.ERROR)
+    arm()
+    deliver("access_token=synthetic&signed_request=x.a")
+    assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.ERROR)
+    arm(native = true)
+    // Invalid nonce fails claims before any signing-key lookup; no signature/network bypass is installed.
+    val jwt = URLEncoder.encode(AuthenticationTokenTestUtil.getEncodedAuthTokenStringForTest(), "UTF-8")
+    deliver("access_token=synthetic&signed_request=x.eyJ1c2VyX2lkIjoiMTIzNCJ9&id_token=$jwt")
+    assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.ERROR)
+    assertThat(AccessToken.getCurrentAccessToken()).isNull()
+  }
+
+  @Test
+  fun `code response uses HTTPS exchange URI and cancellation beats queued work`() {
+    arm()
+    deliver("code=synthetic-code&signed_request=x.eyJ1c2VyX2lkIjoiMTIzNCJ9")
+    assertThat(handler.codeExchangeRedirectUri()).isEqualTo(callback)
+    assertThat(host.isFinishing).isFalse()
+    assertThat(work).hasSize(1) // Only the newly queued code-exchange task may be executed.
+    val exchange = work.single()
+    work.clear()
+    client.cancelHttpsRedirect(generation)
+    exchange.run() // Cancelled guard rejects before constructing/executing GraphRequest.
+    ShadowLooper.idleMainLooper()
+    assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.CANCEL)
+    assertThat(AccessToken.getCurrentAccessToken()).isNull()
+  }
+
+  @Test
+  fun `queued main-thread completion cannot act after supersession or cancellation`() {
+    arm()
+    val delivery = checkNotNull(HttpsLoginAttempt.receive(Intent.ACTION_VIEW, raw("code=synthetic-code"), request.applicationId))
+    assertThat(HttpsLoginAttempt.startProcessing(generation, request.authId, request.applicationId,
+        host.componentName, delivery.values)).isTrue()
+    var effects = 0
+    shadowOf(Looper.getMainLooper()).pause()
+    val worker = Thread { client.withHttpsAttempt(handler, generation) { effects++ } }
+    worker.start(); worker.join()
+    HttpsLoginAttempt.arm("new", request.applicationId, callback, "new-state", host.componentName)
+    shadowOf(Looper.getMainLooper()).idle()
+    assertThat(effects).isZero()
+    client.cancelHttpsRedirect(generation)
+    assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.CANCEL)
+  }
+
+  @Test
+  fun `completion waits for owning Fragment reattachment and Cancel clears deferred success`() {
+    arm()
+    val delivery = checkNotNull(HttpsLoginAttempt.receive(Intent.ACTION_VIEW,
+        raw("code=synthetic-code"), request.applicationId))
+    assertThat(HttpsLoginAttempt.startProcessing(generation, request.authId, request.applicationId,
+        host.componentName, delivery.values)).isTrue()
+    host.supportFragmentManager.beginTransaction().detach(fragment).commitNow()
+    assertThat(handler.codeExchangeRedirectUri()).isEqualTo(callback)
+    var effects = 0
+    client.withHttpsAttempt(handler, generation) { effects++ }
+    assertThat(effects).isZero()
+    host.supportFragmentManager.beginTransaction().attach(fragment).commitNow()
+    client.resumeHttpsCompletion()
+    assertThat(effects).isEqualTo(1)
+    host.supportFragmentManager.beginTransaction().detach(fragment).commitNow()
+    client.withHttpsAttempt(handler, generation) { effects++ }
+    client.cancelHttpsRedirect(generation)
+    host.supportFragmentManager.beginTransaction().attach(fragment).commitNow()
+    client.resumeHttpsCompletion()
+    assertThat(effects).isEqualTo(1)
+    assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.CANCEL)
+  }
+
+  @Test
+  fun `native HTTPS challenge is independent of logger override and ordinary native state is unchanged`() {
+    arm(native = true)
+    val first = state()
+    arm(native = true)
+    assertThat(state()).isNotEqualTo(first)
+    assertThat(org.json.JSONObject(state()).has(LoginLogger.EVENT_PARAM_CHALLENGE)).isTrue()
+    arm(native = true, https = false)
+    assertThat(org.json.JSONObject(state()).has(LoginLogger.EVENT_PARAM_CHALLENGE)).isFalse()
+    shadowOf(host).receiveResult(launch, Activity.RESULT_CANCELED, null)
+    assertThat(host.isFinishing).isTrue()
+  }
+
+  @Test
+  fun `callback-only cold host cannot initialize SDK recreate authorization or keep credentials`() {
+    val generation = checkNotNull(HttpsLoginAttempt.arm("logger", "123", callback, "state",
+        android.content.ComponentName("com.example", "com.example.LoginHost")))
+    (FacebookSdk::class.java.getDeclaredField("sdkInitialized").apply { isAccessible = true }
+        .get(null) as AtomicBoolean).set(false)
+    val intent = Intent().setAction(HttpsLoginAttempt.ACTION)
+        .putExtra(HttpsLoginAttempt.EXTRA_GENERATION, generation)
+        .putExtra("credential", "synthetic")
+    val controller = Robolectric.buildActivity(FacebookActivity::class.java, intent).create()
+    assertThat(controller.get().isFinishing).isTrue()
+    assertThat(controller.get().intent.action).isNull()
+    assertThat(controller.get().intent.data).isNull()
+    assertThat(controller.get().intent.extras).isNull()
+    assertThat(controller.get().currentFragment).isNull()
+    assertThat(FacebookSdk.isInitialized()).isFalse()
+    assertThat(HttpsLoginAttempt.read(generation)).isNull()
+    controller.destroy()
+  }
+
+  @Test
+  fun `expired or lost process metadata cannot complete and ordinary CCT cancellation stays ordinary`() {
+    arm()
+    HttpsLoginAttempt.resetForTests() // Only a live process may own the ingress.
+    client.onActivityResult(1, Activity.RESULT_CANCELED, null)
+    assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.CANCEL)
+    arm(https = false)
+    assertThat(client.httpsRedirectGeneration).isNull()
+    fragment.onActivityResult(1, Activity.RESULT_CANCELED, null)
+    assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.CANCEL)
+  }
+}

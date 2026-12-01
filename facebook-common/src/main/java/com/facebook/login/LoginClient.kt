@@ -12,6 +12,10 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.Parcel
 import android.os.Parcelable
 import android.text.TextUtils
@@ -30,6 +34,7 @@ import com.facebook.internal.Utility.logd
 import com.facebook.internal.Utility.readNonnullStringMapFromParcel
 import com.facebook.internal.Utility.writeNonnullStringMapToParcel
 import com.facebook.internal.Validate
+import com.facebook.internal.login.HttpsLoginAttempt
 import java.lang.Exception
 import java.util.UUID
 import kotlin.jvm.JvmOverloads
@@ -56,6 +61,89 @@ open class LoginClient : Parcelable {
   private var loginLogger: LoginLogger? = null
   private var numActivitiesReturned = 0
   private var numTotalIntentsFired = 0
+  internal var httpsRedirectGeneration: String? = null
+    private set
+  private var httpsRequest: Request? = null
+  // Retained only by the owning client while its Fragment is detached, never by global ingress.
+  private var deferredHttpsAction: (() -> Unit)? = null
+  private var deferredHttpsCancellation: Result? = null
+
+  internal fun setHttpsRedirectGeneration(generation: String, request: Request) {
+    clearHttpsRedirect()
+    httpsRedirectGeneration = generation
+    httpsRequest = request
+  }
+
+  internal fun clearHttpsRedirect() {
+    HttpsLoginAttempt.clear(httpsRedirectGeneration)
+    httpsRedirectGeneration = null
+    httpsRequest = null
+    deferredHttpsAction = null
+    deferredHttpsCancellation = null
+  }
+
+  internal fun cancelHttpsRedirect(generation: String) {
+    if (httpsRedirectGeneration != generation) return
+    val request = pendingRequest ?: return
+    val cancellation = Result.createCancelResult(request, "HTTPS login cancelled or expired")
+    if (activity == null || fragment?.isAdded != true) {
+      HttpsLoginAttempt.clear(generation)
+      deferredHttpsAction = null
+      deferredHttpsCancellation = cancellation
+    } else completeAndValidate(cancellation)
+  }
+
+  internal fun isHttpsRequestCurrent(handler: LoginMethodHandler, generation: String): Boolean {
+    val request = pendingRequest ?: return false
+    val record = HttpsLoginAttempt.read(generation) ?: return false
+    return request === httpsRequest && httpsRedirectGeneration == generation &&
+        getCurrentHandler() === handler && request.authId == record.authId &&
+        request.applicationId == record.appId && request.redirectURI == record.callback &&
+        request.applicationId == FacebookSdk.getApplicationId()
+  }
+
+  internal fun isHttpsCurrent(handler: LoginMethodHandler, generation: String): Boolean {
+    val record = HttpsLoginAttempt.read(generation) ?: return false
+    return isHttpsRequestCurrent(handler, generation) && fragment?.isAdded == true &&
+        activity?.componentName == record.host && activity?.isFinishing == false
+  }
+
+  /** All HTTPS completion/fallback effects are rechecked and run on the main thread. */
+  internal fun withHttpsAttempt(handler: LoginMethodHandler, generation: String, action: () -> Unit) {
+    val deliver = {
+      if (isHttpsRequestCurrent(handler, generation) &&
+          HttpsLoginAttempt.read(generation)?.phase == HttpsLoginAttempt.Phase.PROCESSING) {
+        if (isHttpsCurrent(handler, generation)) action()
+        else if (activity == null || fragment?.isAdded != true) {
+          deferredHttpsAction = { withHttpsAttempt(handler, generation, action) }
+        }
+      }
+    }
+    if (Looper.myLooper() == Looper.getMainLooper()) deliver()
+    else Handler(Looper.getMainLooper()).post { deliver() }
+  }
+
+  internal fun resumeHttpsCompletion() {
+    val cancellation = deferredHttpsCancellation
+    deferredHttpsCancellation = null
+    if (cancellation != null && cancellation.request === pendingRequest) {
+      completeAndValidate(cancellation)
+      return
+    }
+    val completion = deferredHttpsAction
+    deferredHttpsAction = null
+    completion?.invoke()
+  }
+
+  internal fun onHttpsRedirect(generation: String, values: Bundle): Boolean {
+    val request = pendingRequest ?: return false
+    val handler = getCurrentHandler() ?: return false
+    if (!isHttpsCurrent(handler, generation) || handler.httpsRedirectGeneration != generation ||
+        !HttpsLoginAttempt.startProcessing(generation, request.authId, request.applicationId,
+            activity!!.componentName, values)) return false
+    handler.onHttpsRedirect(request, values)
+    return true
+  }
 
   fun interface OnCompletedListener {
     fun onCompleted(result: Result)
@@ -99,6 +187,7 @@ open class LoginClient : Parcelable {
     get() = pendingRequest != null && currentHandler >= 0
 
   fun cancelCurrentHandler() {
+    clearHttpsRedirect()
     getCurrentHandler()?.cancel()
   }
 
@@ -129,6 +218,30 @@ open class LoginClient : Parcelable {
         }
       }
       val currentHandler = getCurrentHandler()
+      val generation = httpsRedirectGeneration
+      if (generation != null && currentHandler != null) {
+        val expectedCode = if (currentHandler is CustomTabLoginMethodHandler) 1 else getLoginRequestCode()
+        if (requestCode != expectedCode) return false
+        if (!isHttpsCurrent(currentHandler, generation)) {
+          cancelHttpsRedirect(generation)
+          return true
+        }
+        val record = HttpsLoginAttempt.read(generation) ?: return true
+        if (record.phase != HttpsLoginAttempt.Phase.WAITING) return true
+        if (currentHandler is CustomTabLoginMethodHandler) {
+          // Never accept a legacy URL for an armed HTTPS launch, even if it has the challenge.
+          val url = data?.getStringExtra(CustomTabMainActivity.EXTRA_URL)
+          val delivery = HttpsLoginAttempt.receive(Intent.ACTION_VIEW, url, record.appId)
+          if (delivery != null) onHttpsRedirect(generation, delivery.values)
+          return true // Resume/child teardown is ambiguous; explicit Cancel owns cancellation.
+        }
+        // Native teardown/Back without OAuth result fields is pending in this scoped proof.
+        val extras = data?.extras
+        val hasOutcome = listOf("access_token", "code", "error", "error_type", "error_code",
+            "error_message", "error_description").any { extras?.containsKey(it) == true }
+        if (!hasOutcome) return true
+        if (!HttpsLoginAttempt.startNativeResult(generation)) return true
+      }
       if ((currentHandler != null) &&
           (!currentHandler.shouldKeepTrackOfMultipleIntents() ||
               data != null ||
@@ -185,6 +298,7 @@ open class LoginClient : Parcelable {
   }
 
   fun tryNextHandler() {
+    clearHttpsRedirect()
     val currentHandlerObject = getCurrentHandler()
     if (currentHandlerObject != null) {
       logAuthorizationMethodComplete(
@@ -272,6 +386,7 @@ open class LoginClient : Parcelable {
   }
 
   fun complete(outcome: Result) {
+    clearHttpsRedirect()
     // The attempt is terminal: an Android SDK LVA launch's record is cleared, so a late callback
     // for it is rejected at the entry points.
     pendingRequest?.let { request ->
@@ -695,6 +810,8 @@ open class LoginClient : Parcelable {
     pendingRequest = source.readParcelable(Request::class.java.classLoader)
     loggingExtras = readNonnullStringMapFromParcel(source)?.toMutableMap()
     extraData = readNonnullStringMapFromParcel(source)?.toMutableMap()
+    httpsRedirectGeneration = source.readString()
+    httpsRequest = if (httpsRedirectGeneration != null) pendingRequest else null
   }
 
   override fun describeContents(): Int = 0
@@ -705,6 +822,7 @@ open class LoginClient : Parcelable {
     dest.writeParcelable(pendingRequest, flags)
     writeNonnullStringMapToParcel(dest, loggingExtras)
     writeNonnullStringMapToParcel(dest, extraData)
+    dest.writeString(httpsRedirectGeneration)
   }
 
   companion object {

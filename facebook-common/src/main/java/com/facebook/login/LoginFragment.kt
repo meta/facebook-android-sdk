@@ -11,10 +11,15 @@ package com.facebook.login
 import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.activity.result.ActivityResult
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +27,7 @@ import androidx.annotation.LayoutRes
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import com.facebook.common.R
+import com.facebook.internal.login.HttpsLoginAttempt
 
 /**
  * This Fragment is a necessary part of the overall Facebook login process but is not meant to be
@@ -37,7 +43,43 @@ open class LoginFragment : Fragment() {
   lateinit var launcher: ActivityResultLauncher<Intent>
     private set
 
-  private lateinit var progressBar: View
+  private var progressBar: View? = null
+  private val httpsHandler = Handler(Looper.getMainLooper())
+  private var httpsTimeout: Runnable? = null
+  private var httpsPendingView: View? = null
+
+  /** Scoped HTTPS proof: an ambiguous child teardown is pending, with explicit Cancel and expiry. */
+  private fun showHttpsPending() {
+    val generation = loginClient.httpsRedirectGeneration ?: return
+    val record = HttpsLoginAttempt.read(generation)
+    if (record == null || loginClient.getCurrentHandler()?.let {
+          loginClient.isHttpsCurrent(it, generation)
+        } != true) {
+      loginClient.cancelHttpsRedirect(generation)
+      return
+    }
+    val root = view as? ViewGroup ?: return
+    httpsPendingView?.let { root.removeView(it) }
+    val pendingView = LinearLayout(root.context).apply {
+      orientation = LinearLayout.VERTICAL
+      val padding = resources.getDimensionPixelSize(R.dimen.com_facebook_https_login_pending_padding)
+      setPadding(padding, padding, padding, padding)
+      addView(TextView(context).apply {
+        setText(R.string.com_facebook_https_login_pending)
+      })
+      addView(Button(context).apply {
+        setText(R.string.com_facebook_https_login_cancel)
+        setOnClickListener { loginClient.cancelHttpsRedirect(generation) }
+      })
+    }
+    httpsPendingView = pendingView
+    root.addView(pendingView)
+    httpsTimeout?.let { httpsHandler.removeCallbacks(it) }
+    val timeout = Runnable { loginClient.cancelHttpsRedirect(generation) }
+    httpsTimeout = timeout
+    httpsHandler.postDelayed(timeout, (record.deadline - android.os.SystemClock.elapsedRealtime())
+        .coerceAtLeast(0))
+  }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -71,9 +113,10 @@ open class LoginFragment : Fragment() {
 
   private fun getLoginMethodHandlerCallback(activity: FragmentActivity): (ActivityResult) -> Unit =
       { result: ActivityResult ->
-        if (result.resultCode == Activity.RESULT_OK) {
+        if (result.resultCode == Activity.RESULT_OK || loginClient.httpsRedirectGeneration != null) {
           loginClient.onActivityResult(
               LoginClient.getLoginRequestCode(), result.resultCode, result.data)
+          showHttpsPending()
         } else {
           activity.finish()
         }
@@ -83,7 +126,15 @@ open class LoginFragment : Fragment() {
     return LoginClient(this)
   }
 
+  override fun onDestroyView() {
+    httpsPendingView?.let { (it.parent as? ViewGroup)?.removeView(it) }
+    httpsPendingView = null
+    progressBar = null
+    super.onDestroyView()
+  }
+
   override fun onDestroy() {
+    httpsHandler.removeCallbacksAndMessages(null)
     loginClient.cancelCurrentHandler()
     super.onDestroy()
   }
@@ -129,6 +180,7 @@ open class LoginFragment : Fragment() {
   }
 
   private fun onLoginClientCompleted(outcome: LoginClient.Result) {
+    httpsHandler.removeCallbacksAndMessages(null)
     request = null
     val resultCode =
         if (outcome.code == LoginClient.Result.Code.CANCEL) Activity.RESULT_CANCELED
@@ -157,7 +209,9 @@ open class LoginFragment : Fragment() {
       activity?.finish()
       return
     }
+    loginClient.resumeHttpsCompletion()
     loginClient.startOrContinueAuth(request)
+    showHttpsPending()
   }
 
   override fun onPause() {
@@ -172,6 +226,7 @@ open class LoginFragment : Fragment() {
   override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
     super.onActivityResult(requestCode, resultCode, data)
     loginClient.onActivityResult(requestCode, resultCode, data)
+    showHttpsPending()
   }
 
   override fun onSaveInstanceState(outState: Bundle) {
@@ -180,12 +235,12 @@ open class LoginFragment : Fragment() {
   }
 
   private fun showSpinner() {
-    progressBar.visibility = View.VISIBLE
+    progressBar?.visibility = View.VISIBLE
     onSpinnerShown()
   }
 
   private fun hideSpinner() {
-    progressBar.visibility = View.GONE
+    progressBar?.visibility = View.GONE
     onSpinnerHidden()
   }
 

@@ -8,6 +8,7 @@
 -->
 
 <resources>
+    <dimen name="com_facebook_https_login_pending_padding">16dp</dimen>
     <dimen name="com_facebook_auth_dialog_corner_radius">2dp</dimen>
     <!--Oversized radius for making sure that when two frames are overlayed the button
     one does not stick out-->

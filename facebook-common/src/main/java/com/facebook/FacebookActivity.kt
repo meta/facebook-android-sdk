@@ -8,6 +8,7 @@
 
 package com.facebook
 
+import android.content.Intent
 import android.content.res.Configuration
 import android.os.Bundle
 import androidx.fragment.app.Fragment
@@ -22,6 +23,8 @@ import com.facebook.internal.NativeProtocol.getMethodArgumentsFromIntent
 import com.facebook.internal.Utility.logd
 import com.facebook.internal.instrument.crashshield.AutoHandleExceptions
 import com.facebook.internal.logging.dumpsys.EndToEndDumper
+import com.facebook.internal.login.HttpsLoginAttempt
+import com.facebook.internal.login.HttpsLoginRedirectActivity
 import com.facebook.login.LoginFragment
 import java.io.FileDescriptor
 import java.io.PrintWriter
@@ -46,6 +49,14 @@ open class FacebookActivity : FragmentActivity() {
   public override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     val intent = intent
+    if (intent.action == HttpsLoginAttempt.ACTION) {
+      // CLEAR_TOP found no live original host. Never authorize from callback-only launch data.
+      HttpsLoginAttempt.clear(intent.getStringExtra(HttpsLoginAttempt.EXTRA_GENERATION))
+      HttpsLoginRedirectActivity.scrub(intent)
+      setIntent(Intent())
+      finish()
+      return
+    }
 
     // Some apps using this sdk don't put the sdk initialize code in the application
     // on create method. This can cause issues when opening this activity after an application
@@ -88,6 +99,20 @@ open class FacebookActivity : FragmentActivity() {
       }
     }
     return fragment
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    if (intent.action != HttpsLoginAttempt.ACTION) return
+    val generation = intent.getStringExtra(HttpsLoginAttempt.EXTRA_GENERATION)
+    val values = intent.getBundleExtra(HttpsLoginAttempt.EXTRA_VALUES)
+    HttpsLoginRedirectActivity.scrub(intent)
+    // Keep the original host launch Intent: it carries the original request, not credentials.
+    val client = (currentFragment as? LoginFragment)?.loginClient
+    if (generation == null || values == null ||
+        client?.onHttpsRedirect(generation, values) != true) {
+      HttpsLoginAttempt.clear(generation)
+    }
   }
 
   override fun onConfigurationChanged(newConfig: Configuration) {

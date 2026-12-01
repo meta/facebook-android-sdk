@@ -11,6 +11,8 @@
   xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2"
   include_native_variations="false"
   >
+    <string name="com_facebook_https_login_pending" description="Explains a pending login after the browser or Facebook app closes without a result; Cancel ends this request, not a login already completed elsewhere">Waiting for HTTPS login return. Closing the browser or Facebook app may only end the handoff. Cancel here to end this login. This attempt expires after five minutes.</string>
+    <string name="com_facebook_https_login_cancel" description="Button that cancels the pending HTTPS login request">Cancel HTTPS login</string>
     <string name="com_facebook_like_button_not_liked">Like</string>
     <string name="com_facebook_like_button_liked">Liked</string>
     <string name="com_facebook_loginview_log_out_button">Log out</string>

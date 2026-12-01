@@ -178,7 +178,16 @@ abstract class WebLoginMethodHandler : LoginMethodHandler {
       return
     }
 
-    // Standard Facebook redirect URI - process normally
+    completeResponse(request, values, error)
+  }
+
+  /** Only the SDK's request-bound HTTPS ingress may use this instead of the custom-URI branch. */
+  protected fun completeResponse(
+      request: LoginClient.Request, values: Bundle?, error: FacebookException?
+  ) {
+    val loginClient = loginClient
+    e2e = null
+    // Standard result processing, including existing cookie-token and token-factory behavior.
     var outcome: LoginClient.Result
     if (values != null) {
       // Actual e2e we got from the dialog should be used for logging.
@@ -190,10 +199,15 @@ abstract class WebLoginMethodHandler : LoginMethodHandler {
             createAccessTokenFromWebBundle(
                 request.permissions, values, tokenSource, request.applicationId)
         val authenticationToken = createAuthenticationTokenFromWebBundle(values, request.nonce)
+        if (httpsRedirectGeneration != null && token == null) {
+          throw FacebookException("No access token in HTTPS result")
+        }
         outcome =
             LoginClient.Result.createCompositeTokenResult(
                 loginClient.pendingRequest, token, authenticationToken)
 
+        val generation = httpsRedirectGeneration
+        if (generation != null && !loginClient.isHttpsCurrent(this, generation)) return
         // Ensure any cookies set by the dialog are saved
         // This is to work around a bug where CookieManager may fail to instantiate if
         // CookieSyncManager has never been created.

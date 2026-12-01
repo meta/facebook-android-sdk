@@ -97,8 +97,15 @@ class CustomTabLoginMethodHandler : WebLoginMethodHandler {
       intent.putExtra(
           CustomTabMainActivity.EXTRA_ANDROID_LVA_LAUNCH_NONCE, androidLvaLaunch.launchNonce)
     }
-    @Suppress("DEPRECATION")
-    loginClient.fragment?.startActivityForResult(intent, CUSTOM_TAB_REQUEST_CODE)
+    armHttpsRedirect(request, parameters.getString(ServerProtocol.DIALOG_PARAM_REDIRECT_URI),
+        parameters.getString(ServerProtocol.DIALOG_PARAM_STATE))
+    try {
+      @Suppress("DEPRECATION")
+      loginClient.fragment?.startActivityForResult(intent, CUSTOM_TAB_REQUEST_CODE)
+    } catch (error: RuntimeException) {
+      loginClient.clearHttpsRedirect()
+      throw error
+    }
     return 1
   }
 
@@ -225,52 +232,52 @@ class CustomTabLoginMethodHandler : WebLoginMethodHandler {
       val uri = Uri.parse(url)
       val values = parseUrlQueryString(uri.query)
       values.putAll(parseUrlQueryString(uri.fragment))
-      if (!validateChallengeParam(values)) {
-        super.onComplete(request, null, FacebookException("Invalid state parameter"))
+      processCustomTabValues(request, values, false)
+    }
+  }
+
+  internal override fun onHttpsRedirect(request: LoginClient.Request, values: Bundle) {
+    processCustomTabValues(request, values, true)
+  }
+
+  private fun processCustomTabValues(request: LoginClient.Request, values: Bundle, https: Boolean) {
+    val generation = httpsRedirectGeneration
+    val complete: (Bundle?, FacebookException?) -> Unit = { result, error ->
+      if (https && generation != null) {
+        loginClient.withHttpsAttempt(this, generation) { completeResponse(request, result, error) }
+      } else if (!https) {
+        super.onComplete(request, result, error)
+      }
+    }
+    if (!validateChallengeParam(values)) {
+      complete(null, FacebookException("Invalid state parameter"))
+      return
+    }
+    val error = values.getString("error") ?: values.getString("error_type")
+    val errorMessage = values.getString("error_msg") ?: values.getString("error_message") ?:
+        values.getString("error_description")
+    val errorCode = try {
+      values.getString("error_code")?.toInt() ?: FacebookRequestError.INVALID_ERROR_CODE
+    } catch (_: NumberFormatException) { FacebookRequestError.INVALID_ERROR_CODE }
+    if (isNullOrEmpty(error) && isNullOrEmpty(errorMessage) &&
+        errorCode == FacebookRequestError.INVALID_ERROR_CODE) {
+      if (values.containsKey("access_token")) {
+        complete(values, null)
         return
       }
-      var error = values.getString("error")
-      if (error == null) {
-        error = values.getString("error_type")
-      }
-      var errorMessage = values.getString("error_msg")
-      if (errorMessage == null) {
-        errorMessage = values.getString("error_message")
-      }
-      if (errorMessage == null) {
-        errorMessage = values.getString("error_description")
-      }
-      val errorCodeString = values.getString("error_code")
-      val errorCode =
-          try {
-            errorCodeString?.toInt() ?: FacebookRequestError.INVALID_ERROR_CODE
-          } catch (ex: NumberFormatException) {
-            FacebookRequestError.INVALID_ERROR_CODE
-          }
-      if (isNullOrEmpty(error) &&
-          isNullOrEmpty(errorMessage) &&
-          errorCode == FacebookRequestError.INVALID_ERROR_CODE) {
-        if (values.containsKey("access_token")) {
-          super.onComplete(request, values, null)
-          return
+      getExecutor().execute {
+        try {
+          complete(processCodeExchange(request, values), null)
+        } catch (ex: FacebookException) {
+          complete(null, ex)
         }
-        getExecutor().execute {
-          try {
-            val processedValues = processCodeExchange(request, values)
-            onComplete(request, processedValues, null)
-          } catch (ex: FacebookException) {
-            onComplete(request, null, ex)
-          }
-        }
-      } else if (error != null &&
-          (error == "access_denied" || error == "OAuthAccessDeniedException")) {
-        super.onComplete(request, null, FacebookOperationCanceledException())
-      } else if (errorCode == API_EC_DIALOG_CANCEL) {
-        super.onComplete(request, null, FacebookOperationCanceledException())
-      } else {
-        val requestError = FacebookRequestError(errorCode, error, errorMessage)
-        super.onComplete(request, null, FacebookServiceException(requestError, errorMessage))
       }
+    } else if (error == "access_denied" || error == "OAuthAccessDeniedException" ||
+        errorCode == API_EC_DIALOG_CANCEL) {
+      complete(null, FacebookOperationCanceledException())
+    } else {
+      val requestError = FacebookRequestError(errorCode, error, errorMessage)
+      complete(null, FacebookServiceException(requestError, errorMessage))
     }
   }
 
