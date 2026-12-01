@@ -161,11 +161,14 @@ object FetchedAppGateKeepersManager {
             }
         }
         val response = getAppGateKeepersQueryResponse()
-        val context = FacebookSdk.getApplicationContext()
-        val gateKeepersKey = String.format(APP_GATEKEEPERS_PREFS_KEY_FORMAT, applicationId)
-        val gateKeepersSharedPrefs =
-            context.getSharedPreferences(APP_GATEKEEPERS_PREFS_STORE, Context.MODE_PRIVATE)
-        gateKeepersSharedPrefs.edit().putString(gateKeepersKey, response.toString()).apply()
+        // As in the async load, a failed fetch ({}) must not replace the persisted gatekeepers.
+        if (response.length() != 0) {
+            val context = FacebookSdk.getApplicationContext()
+            val gateKeepersKey = String.format(APP_GATEKEEPERS_PREFS_KEY_FORMAT, applicationId)
+            val gateKeepersSharedPrefs =
+                context.getSharedPreferences(APP_GATEKEEPERS_PREFS_STORE, Context.MODE_PRIVATE)
+            gateKeepersSharedPrefs.edit().putString(gateKeepersKey, response.toString()).apply()
+        }
         return parseAppGateKeepersFromJSON(applicationId, response)
     }
 
@@ -274,7 +277,8 @@ object FetchedAppGateKeepersManager {
         val response = request.executeAndWait()
         AndroidLvaGate.onGateKeepersFetched(
             applicationId.orEmpty(), response.jsonObject, response.error != null || !isBoundToApp)
-        return response.jsonObject ?: JSONObject()
+        // An error response reads as empty, so neither fetch path persists it.
+        return response.jsonObject?.takeIf { response.error == null } ?: JSONObject()
     }
 
     @Synchronized

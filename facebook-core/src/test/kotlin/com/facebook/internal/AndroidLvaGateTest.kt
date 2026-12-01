@@ -368,6 +368,33 @@ class AndroidLvaGateTest : FacebookPowerMockTestCase() {
     assertThat(AndroidLvaGate.getSnapshot().isEnabled).isFalse
   }
 
+  private fun persistedGateKeepers(): String? =
+      ApplicationProvider.getApplicationContext<Context>()
+          .getSharedPreferences(
+              FetchedAppGateKeepersManager.APP_GATEKEEPERS_PREFS_STORE, Context.MODE_PRIVATE)
+          .getString(
+              String.format(FetchedAppGateKeepersManager.APP_GATEKEEPERS_PREFS_KEY_FORMAT, APP_ID),
+              null)
+
+  @Test
+  fun `a failed refresh keeps the persisted gatekeepers`() {
+    whenever(mockResponse.jsonObject).thenReturn(enabledResponse)
+    FetchedAppGateKeepersManager.queryAppGateKeepers(APP_ID, true)
+    assertThat(persistedGateKeepers()).isEqualTo(enabledResponse.toString())
+    fetch(enabledResponse, at = System.currentTimeMillis() - 2 * HOUR)
+    whenever(mockResponse.error).thenReturn(mock<FacebookRequestError>())
+
+    // The gate's own refresh while offline: no body.
+    whenever(mockResponse.jsonObject).thenReturn(null)
+    AndroidLvaGate.getSnapshot()
+    scheduled.single().run()
+    // An error with a body.
+    whenever(mockResponse.jsonObject).thenReturn(response("other" to true))
+    FetchedAppGateKeepersManager.queryAppGateKeepers(APP_ID, true)
+
+    assertThat(persistedGateKeepers()).isEqualTo(enabledResponse.toString())
+  }
+
   @Test
   fun `an enabled gate refreshes itself even while the manager's cache is fresh`() {
     makeManagerCacheFresh()

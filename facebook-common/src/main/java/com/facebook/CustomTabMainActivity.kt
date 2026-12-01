@@ -80,6 +80,10 @@ class CustomTabMainActivity : Activity() {
       // The resume that immediately follows creation is not a return from the custom tab.
       shouldCloseCustomTab = false
       if (!couldOpenCustomTab) {
+        // LoginClient tries the next handler on this result.
+        setResult(
+            RESULT_CANCELED, withAndroidLvaResultExtras(intent.putExtra(NO_ACTIVITY_EXCEPTION, true)))
+        finish()
         return
       }
     }
@@ -182,7 +186,7 @@ class CustomTabMainActivity : Activity() {
     }
   }
 
-  /** Opens the custom tab; on failure, sets the no-activity result and finishes. */
+  /** Opens the custom tab, and returns whether it could. */
   private fun openCustomTab(
       action: String,
       parameters: Bundle?,
@@ -195,16 +199,7 @@ class CustomTabMainActivity : Activity() {
           LoginTargetApp.INSTAGRAM -> InstagramCustomTab(action, parameters)
           else -> CustomTab(action, parameters)
         }
-    val couldOpenCustomTab =
-        customTab.openCustomTab(this, chromePackage, sendToExternalDefaultHandler)
-    if (!couldOpenCustomTab) {
-      // Continue can fail after the first launch registered the redirect receiver.
-      unregisterRedirectReceiver()
-      setResult(
-          RESULT_CANCELED, withAndroidLvaResultExtras(intent.putExtra(NO_ACTIVITY_EXCEPTION, true)))
-      finish()
-    }
-    return couldOpenCustomTab
+    return customTab.openCustomTab(this, chromePackage, sendToExternalDefaultHandler)
   }
 
   /**
@@ -278,7 +273,11 @@ class CustomTabMainActivity : Activity() {
     parameters.putString(ServerProtocol.DIALOG_PARAM_SSO_DEVICE, ANDROID_LVA_PACKAGE_ONLY_SSO)
     // The activity is already resumed, so the next resume is the return from this custom tab and
     // must count as a resume without a result (shouldCloseCustomTab stays true).
-    openCustomTab(action, parameters)
+    if (!openCustomTab(action, parameters)) {
+      // A plain cancel, which also unregisters the redirect receiver: on the no-activity result,
+      // LoginClient would fall back to the next handler (WebView login).
+      sendResult(RESULT_CANCELED, null)
+    }
   }
 
   private fun unregisterRedirectReceiver() {

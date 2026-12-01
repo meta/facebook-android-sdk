@@ -352,7 +352,7 @@ class CustomTabMainActivityAndroidLvaTest : FacebookPowerMockTestCase() {
   }
 
   @Test
-  fun `a Continue whose browser launch fails cancels and unregisters the redirect receiver`() {
+  fun `a failed Continue launch cancels without falling back and unregisters the receiver`() {
     launchRecord()
     doNothing()
         .doThrow(ActivityNotFoundException())
@@ -366,9 +366,12 @@ class CustomTabMainActivityAndroidLvaTest : FacebookPowerMockTestCase() {
     assertThat(activity.isFinishing).isTrue
     val shadow = Shadows.shadowOf(activity)
     assertThat(shadow.resultCode).isEqualTo(Activity.RESULT_CANCELED)
+    // With the no-activity extra, LoginClient would try the next handler (WebView login). A plain
+    // cancel may carry no intent at all.
     assertThat(
-            shadow.resultIntent.getBooleanExtra(CustomTabMainActivity.NO_ACTIVITY_EXCEPTION, false))
-        .isTrue
+            shadow.resultIntent?.getBooleanExtra(CustomTabMainActivity.NO_ACTIVITY_EXCEPTION, false)
+                ?: false)
+        .isFalse
     verify(mockLocalBroadcastManager).unregisterReceiver(receivers.firstValue)
   }
 
