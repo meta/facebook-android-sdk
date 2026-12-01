@@ -10,6 +10,7 @@ package com.facebook
 
 import android.content.Intent
 import android.os.Bundle
+import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import com.facebook.internal.ServerProtocol
 import com.facebook.login.LoginTargetApp
 import org.assertj.core.api.Assertions.assertThat
@@ -63,6 +64,27 @@ class CustomTabMainActivityHttpsRedirectTest : FacebookTestCase() {
                     target = LoginTargetApp.INSTAGRAM)
                 .hasExtra(EXTERNAL_HANDLER_EXTRA))
         .isFalse()
+  }
+
+  @Test
+  fun `destroyed HTTPS and LVA wrappers cannot navigate from a later legacy broadcast`() {
+    for (lva in listOf(false, true)) {
+      val intent = Intent().apply {
+        putExtra(CustomTabMainActivity.EXTRA_ACTION, "oauth")
+        putExtra(CustomTabMainActivity.EXTRA_PARAMS, parameters("https://example.com/login/callback"))
+        putExtra(CustomTabMainActivity.EXTRA_TARGET_APP, LoginTargetApp.FACEBOOK.toString())
+        putExtra(CustomTabMainActivity.EXTRA_CHROME_PACKAGE, CHROME_PACKAGE)
+        if (lva) putExtra(CustomTabMainActivity.EXTRA_ANDROID_LVA_STATE, "synthetic-lva-state")
+      }
+      val controller = Robolectric.buildActivity(CustomTabMainActivity::class.java, intent).create()
+      val activity = controller.get()
+      assertThat(shadowOf(activity).nextStartedActivity).isNotNull()
+      controller.destroy()
+      LocalBroadcastManager.getInstance(activity).sendBroadcastSync(
+          Intent(CustomTabActivity.CUSTOM_TAB_REDIRECT_ACTION)
+              .putExtra(CustomTabMainActivity.EXTRA_URL, "fbconnect://cct.example?state=unmarked"))
+      assertThat(shadowOf(activity).nextStartedActivity).describedAs("destroyed wrapper, LVA=$lva").isNull()
+    }
   }
 
   private fun parameters(redirect: String?): Bundle =

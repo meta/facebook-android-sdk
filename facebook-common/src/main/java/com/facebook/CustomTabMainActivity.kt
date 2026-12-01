@@ -160,10 +160,7 @@ class CustomTabMainActivity : Activity() {
   }
 
   override fun onDestroy() {
-    // A recreated LVA activity registers its own receiver, so the destroyed one's must not linger.
-    if (androidLvaState != null) {
-      unregisterRedirectReceiver()
-    }
+    unregisterRedirectReceiver()
     super.onDestroy()
   }
 
