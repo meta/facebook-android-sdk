@@ -162,7 +162,9 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
     AccessToken.setCurrentAccessToken(null)
     work.clear()
     HttpsLoginAttempt.resetForTests()
-    resolve(Intent(Intent.ACTION_VIEW, Uri.parse(callback)).setPackage(context.packageName),
+    resolve(Intent(Intent.ACTION_VIEW, Uri.parse(callback))
+        .addCategory(Intent.CATEGORY_DEFAULT).addCategory(Intent.CATEGORY_BROWSABLE)
+        .setPackage(context.packageName),
         HttpsLoginRedirectActivity::class.java.name, context.packageName)
     resolve(Intent(Intent.ACTION_VIEW, Uri.parse("fb${AuthenticationTokenTestUtil.APP_ID}://authorize/")),
         CustomTabActivity::class.java.name, context.packageName)
@@ -445,6 +447,24 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
       assertThat(appEvents()).containsExactly("success")
       assertThat(AccessToken.getCurrentAccessToken()?.token).isEqualTo("synthetic")
     }
+  }
+
+  @Test
+  fun `CCT uses the SDK HTTPS receiver when no compatible legacy return is available`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    resolve(Intent(Intent.ACTION_VIEW, Uri.parse("fb${AuthenticationTokenTestUtil.APP_ID}://authorize/"))
+        .addCategory(Intent.CATEGORY_DEFAULT).addCategory(Intent.CATEGORY_BROWSABLE),
+        "com.other.app.CallbackActivity", "com.other.app")
+    resolve(Intent(Intent.ACTION_VIEW, Uri.parse("fbconnect://cct.${context.packageName}"))
+        .addCategory(Intent.CATEGORY_DEFAULT).addCategory(Intent.CATEGORY_BROWSABLE),
+        "com.other.app.CallbackActivity", "com.other.app")
+    assertThat(com.facebook.internal.CustomTabUtils.getValidRedirectURI(
+        "fb${AuthenticationTokenTestUtil.APP_ID}://authorize/")).isEmpty()
+    arm()
+    assertThat(launch.getBundleExtra(CustomTabMainActivity.EXTRA_PARAMS)?.getString("redirect_uri"))
+        .isEqualTo(callback)
+    deliver()
+    assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.SUCCESS)
   }
 
   @Test

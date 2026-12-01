@@ -8,11 +8,16 @@
 
 package com.facebook.internal
 
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.content.pm.ResolveInfo
 import androidx.browser.customtabs.CustomTabsService
 import com.facebook.FacebookSdk.getApplicationContext
 import com.facebook.internal.Validate.hasCustomTabRedirectActivity
+import com.facebook.internal.login.HttpsLoginAttempt
+import com.facebook.internal.login.HttpsLoginRedirectActivity
 import com.facebook.internal.instrument.crashshield.AutoHandleExceptions
 
 @AutoHandleExceptions
@@ -26,6 +31,9 @@ object CustomTabUtils {
 
   @JvmStatic
   fun getValidRedirectURI(developerDefinedRedirectURI: String): String {
+    if (hasHttpsLoginRedirectActivity(getApplicationContext(), developerDefinedRedirectURI)) {
+      return developerDefinedRedirectURI
+    }
     val hasDeveloperDefinedRedirect =
         hasCustomTabRedirectActivity(getApplicationContext(), developerDefinedRedirectURI)
     if (hasDeveloperDefinedRedirect) {
@@ -38,6 +46,20 @@ object CustomTabUtils {
       }
     }
     return ""
+  }
+
+  /** Declared SDK ingress only; this does not assert Android domain verification. */
+  @JvmStatic
+  fun hasHttpsLoginRedirectActivity(context: Context, redirectURI: String?): Boolean {
+    if (!HttpsLoginAttempt.isHttps(redirectURI)) return false
+    val receiver = Intent(Intent.ACTION_VIEW, Uri.parse(redirectURI))
+        .addCategory(Intent.CATEGORY_DEFAULT)
+        .addCategory(Intent.CATEGORY_BROWSABLE)
+        .setPackage(context.packageName)
+    return context.packageManager.queryIntentActivities(receiver, PackageManager.MATCH_DEFAULT_ONLY).any {
+      it.activityInfo?.name == HttpsLoginRedirectActivity::class.java.name &&
+          it.activityInfo?.packageName == context.packageName && it.activityInfo?.exported == true
+    }
   }
 
   @JvmStatic

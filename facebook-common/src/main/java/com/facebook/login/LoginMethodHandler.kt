@@ -23,6 +23,7 @@ import com.facebook.FacebookSdk
 import com.facebook.FacebookServiceException
 import com.facebook.appevents.InternalAppEventsLogger
 import com.facebook.internal.AnalyticsEvents
+import com.facebook.internal.CustomTabUtils
 import com.facebook.internal.NativeProtocol
 import com.facebook.internal.ServerProtocol
 import com.facebook.internal.Utility.getBundleLongAsDate
@@ -30,7 +31,6 @@ import com.facebook.internal.Utility.isNullOrEmpty
 import com.facebook.internal.Utility.readStringMapFromParcel
 import com.facebook.internal.Utility.writeStringMapToParcel
 import com.facebook.internal.login.HttpsLoginAttempt
-import com.facebook.internal.login.HttpsLoginRedirectActivity
 import com.facebook.login.PKCEUtil.createCodeExchangeRequest
 import java.io.UnsupportedEncodingException
 import java.util.Date
@@ -87,13 +87,7 @@ abstract class LoginMethodHandler : Parcelable {
 
   protected fun supportsHttpsRedirect(callback: String?): Boolean {
     val activity = loginClient.activity ?: return false
-    if (!HttpsLoginAttempt.isHttps(callback)) return false
-    val receiver = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(callback))
-        .setPackage(activity.packageName)
-    return activity.packageManager.queryIntentActivities(receiver, 0).any {
-      it.activityInfo?.name == HttpsLoginRedirectActivity::class.java.name &&
-          it.activityInfo?.packageName == activity.packageName
-    }
+    return CustomTabUtils.hasHttpsLoginRedirectActivity(activity, callback)
   }
 
   open fun needsInternetPermission(): Boolean = false

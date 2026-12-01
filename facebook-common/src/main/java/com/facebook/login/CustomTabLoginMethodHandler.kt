@@ -66,6 +66,11 @@ class CustomTabLoginMethodHandler : WebLoginMethodHandler {
   override fun tryAuthorize(request: Request): Int {
     val loginClient = loginClient
     assignAndroidLvaClientArm(request)
+    val callback = request.redirectURI
+    if (callback != null && supportsHttpsRedirect(callback)) {
+      val selected = getValidRedirectURI(callback)
+      if (selected.isNotEmpty()) validRedirectURI = selected
+    }
     if (getRedirectUrl().isEmpty()) {
       return 0
     }
@@ -301,12 +306,13 @@ class CustomTabLoginMethodHandler : WebLoginMethodHandler {
 
   internal constructor(source: Parcel) : super(source) {
     expectedChallenge = source.readString()
-    validRedirectURI = getValidRedirectURI(developerDefinedRedirectURI)
+    validRedirectURI = source.readString().orEmpty()
   }
 
   override fun writeToParcel(dest: Parcel, flags: Int) {
     super.writeToParcel(dest, flags)
     dest.writeString(expectedChallenge)
+    dest.writeString(validRedirectURI)
   }
 
   companion object {
