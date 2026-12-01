@@ -20,6 +20,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Parcel
 import android.util.Base64
 import androidx.fragment.app.Fragment
 import androidx.test.core.app.ApplicationProvider
@@ -30,6 +31,9 @@ import com.facebook.CallbackManager
 import com.facebook.CustomTabActivity
 import com.facebook.CustomTabMainActivity
 import com.facebook.FacebookActivity
+import com.facebook.FacebookAppLinkHandlingDisabledException
+import com.facebook.FacebookAuthorizationException
+import com.facebook.FacebookException
 import com.facebook.FacebookCallback
 import com.facebook.FacebookSdk
 import com.facebook.FacebookTestCase
@@ -38,6 +42,7 @@ import com.facebook.GraphResponse
 import com.facebook.common.R
 import com.facebook.internal.security.OidcSecurityUtil
 import com.facebook.internal.login.HttpsLoginAttempt
+import com.facebook.internal.login.HttpsLoginLinkHandling
 import com.facebook.internal.login.HttpsLoginRedirectActivity
 import com.facebook.internal.login.HttpsLoginProviderTestHelper
 import java.net.URLEncoder
@@ -54,6 +59,8 @@ import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import org.mockito.kotlin.mock
+import org.mockito.kotlin.never
+import org.mockito.kotlin.spy
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 import org.json.JSONObject
@@ -180,6 +187,17 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
     return "$data." + Base64.encodeToString(signature, Base64.URL_SAFE or Base64.NO_WRAP)
   }
 
+  /** Bridge-only simulated API-31 toggle; typed service calls are tested separately without Robolectric. */
+  @Implements(value = HttpsLoginLinkHandling::class, isInAndroidSdk = false)
+  class LinkHandlingToggle {
+    @Implementation
+    fun isExplicitlyDisabled(context: Context, sdkInt: Int): Boolean = disabled
+
+    companion object {
+      var disabled = false
+    }
+  }
+
   private val callback = "https://example.com/login/callback"
   private val oldFields = mutableMapOf<String, Any?>()
   private var oldInitialized = false
@@ -278,6 +296,7 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
     (FacebookSdk::class.java.getDeclaredField("sdkInitialized").apply { isAccessible = true }
         .get(null) as AtomicBoolean).set(oldInitialized)
     work.clear() // Never execute Profile/key/token/SDK network work in these framework tests.
+    LinkHandlingToggle.disabled = false
   }
 
   private fun prepareHost() {
@@ -367,6 +386,58 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
     return events
   }
 
+  private fun appErrorsAfterSerialization(result: LoginClient.Result): List<FacebookException> {
+    val intent = Intent().putExtra(LoginFragment.RESULT_KEY, result)
+    val written = Parcel.obtain()
+    val bytes = try {
+      intent.writeToParcel(written, 0)
+      written.marshall()
+    } finally {
+      written.recycle()
+    }
+    val read = Parcel.obtain()
+    val restored = try {
+      read.unmarshall(bytes, 0, bytes.size)
+      read.setDataPosition(0)
+      Intent.CREATOR.createFromParcel(read)
+    } finally {
+      read.recycle()
+    }
+    val errors = mutableListOf<FacebookException>()
+    val callbacks = CallbackManager.Factory.create()
+    LoginManager().registerCallback(callbacks, object : FacebookCallback<LoginResult> {
+      override fun onSuccess(result: LoginResult) = throw AssertionError("Expected onError")
+      override fun onCancel() = throw AssertionError("Expected onError")
+      override fun onError(error: FacebookException) { errors.add(error) }
+    })
+    assertThat(callbacks.onActivityResult(LoginClient.getLoginRequestCode(), Activity.RESULT_OK, restored))
+        .isTrue()
+    return errors
+  }
+
+  @Test
+  fun `disabled links error type depends on the serialized code not diagnostic text`() {
+    prepareHost()
+    request = LoginClient.Request(LoginBehavior.WEB_ONLY, setOf("public_profile"),
+        DefaultAudience.FRIENDS, "rerequest", AuthenticationTokenTestUtil.APP_ID,
+        "typed-error", redirectURI = callback)
+    for (message in listOf("App-provided replacement diagnostic", "", null)) {
+      val result = LoginClient.Result.createErrorResult(request, null, message,
+          LoginClient.ERROR_CODE_APP_LINK_HANDLING_DISABLED)
+      val errors = appErrorsAfterSerialization(result)
+      assertThat(errors).hasSize(1)
+      assertThat(errors.single()).isInstanceOf(FacebookAppLinkHandlingDisabledException::class.java)
+    }
+    for (code in listOf(null, "sdk_unrecognized_error", "190")) {
+      val result = LoginClient.Result.createErrorResult(request, "HTTPS login unavailable",
+          "Android 'Open supported links' is off for this app.", code)
+      val errors = appErrorsAfterSerialization(result)
+      assertThat(errors).hasSize(1)
+      assertThat(errors.single().javaClass).isEqualTo(FacebookAuthorizationException::class.java)
+      assertThat(errors.single().message).isEqualTo(result.errorMessage)
+    }
+  }
+
   private fun rejectHttps(url: String) {
     // Robolectric's started-activity queue is application-wide; discard the earlier login launch.
     while (shadowOf(host).nextStartedActivity != null) { }
@@ -376,6 +447,92 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
     assertThat(incoming.extras).isNull()
     assertThat(shadowOf(receiver.get()).nextStartedActivity).isNull()
     receiver.destroy()
+  }
+
+  @Test
+  @Config(shadows = [LinkHandlingToggle::class])
+  fun `explicitly disabled supported links stops HTTPS native and CCT before launch prefetch or fallback`() {
+    LinkHandlingToggle.disabled = true
+    FacebookSdk.hasCustomTabsPrefetching = true
+    for (native in listOf(false, true)) {
+      prepareHost()
+      request = LoginClient.Request(LoginBehavior.NATIVE_WITH_FALLBACK, setOf("public_profile"),
+          DefaultAudience.FRIENDS, "rerequest", AuthenticationTokenTestUtil.APP_ID,
+          "link-handling", redirectURI = callback)
+      handler = if (native) spy(KatanaProxyLoginMethodHandler(client))
+          else spy(CustomTabLoginMethodHandler(client))
+      val fallback = mock<LoginMethodHandler>()
+      whenever(fallback.nameForLogging).thenReturn("fallback")
+      whenever(fallback.tryAuthorize(request)).thenReturn(1)
+      client.install(request, handler, handlerIndex = -1)
+      client.handlersToTry = arrayOf(handler, fallback)
+      val results = trackCompletions()
+      work.clear()
+      client.tryNextHandler()
+      verify(handler, never()).tryAuthorize(request)
+      verify(fallback, never()).tryAuthorize(request)
+      assertThat(shadowOf(host).nextStartedActivityForResult).isNull()
+      assertThat(work).isEmpty()
+      assertThat(results).hasSize(1)
+      assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.ERROR)
+      assertThat(outcome().request).isSameAs(request)
+      assertThat(outcome().errorMessage).contains("Open supported links", "Android Settings", "retry")
+          .doesNotContain(callback)
+      assertThat(client.pendingRequest).isNull()
+      assertThat(client.httpsRedirectGeneration).isNull()
+      assertThat(appEvents()).containsExactly("error")
+      assertThat(outcome().errorCode).isEqualTo(LoginClient.ERROR_CODE_APP_LINK_HANDLING_DISABLED)
+      val errors = appErrorsAfterSerialization(outcome())
+      assertThat(errors).hasSize(1)
+      assertThat(errors.single()).isInstanceOf(FacebookAppLinkHandlingDisabledException::class.java)
+          .isInstanceOf(FacebookAuthorizationException::class.java)
+      assertThat(errors.single().message).isEqualTo(outcome().errorMessage)
+      work.clear()
+    }
+  }
+
+  @Test
+  @Config(shadows = [LinkHandlingToggle::class])
+  fun `supported links policy leaves allowed HTTPS legacy Instagram and GetToken delegation unchanged`() {
+    for (scenario in listOf("allowed-https", "legacy", "instagram", "get-token")) {
+      LinkHandlingToggle.disabled = scenario != "allowed-https"
+      prepareHost()
+      request = LoginClient.Request(LoginBehavior.NATIVE_WITH_FALLBACK, setOf("public_profile"),
+          DefaultAudience.FRIENDS, "rerequest", AuthenticationTokenTestUtil.APP_ID,
+          "link-handling", targetApp = if (scenario == "instagram") LoginTargetApp.INSTAGRAM
+              else LoginTargetApp.FACEBOOK,
+          redirectURI = if (scenario == "legacy") "fb123://authorize/" else callback)
+      handler = if (scenario == "get-token") mock<GetTokenLoginMethodHandler>()
+          else mock<CustomTabLoginMethodHandler>()
+      whenever(handler.tryAuthorize(request)).thenReturn(1)
+      whenever(handler.nameForLogging).thenReturn("scope-control")
+      client.install(request, handler)
+      val results = trackCompletions()
+      assertThat(client.tryCurrentHandler()).isTrue()
+      verify(handler).tryAuthorize(request)
+      assertThat(results).isEmpty()
+      work.clear()
+    }
+  }
+
+  @Test
+  @Config(shadows = [LinkHandlingToggle::class])
+  fun `manifest receiver error takes precedence over disabled supported links`() {
+    LinkHandlingToggle.disabled = true
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val receiver = Intent(Intent.ACTION_VIEW, Uri.parse(callback))
+        .addCategory(Intent.CATEGORY_DEFAULT).addCategory(Intent.CATEGORY_BROWSABLE)
+        .setPackage(context.packageName)
+    shadowOf(context.packageManager).setResolveInfosForIntent(receiver, emptyList())
+    prepareHost()
+    request = LoginClient.Request(LoginBehavior.WEB_ONLY, setOf("public_profile"),
+        DefaultAudience.FRIENDS, "rerequest", AuthenticationTokenTestUtil.APP_ID,
+        "link-handling", redirectURI = callback)
+    handler = CustomTabLoginMethodHandler(client)
+    client.install(request, handler)
+    assertThat(client.tryCurrentHandler()).isTrue()
+    assertThat(outcome().errorMessage).contains("HttpsLoginRedirectActivity")
+        .doesNotContain("Open supported links")
   }
 
   @Test

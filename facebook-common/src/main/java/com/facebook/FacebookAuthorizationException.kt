@@ -9,7 +9,7 @@
 package com.facebook
 
 /** An Exception indicating that Login failed. */
-class FacebookAuthorizationException : FacebookException {
+open class FacebookAuthorizationException : FacebookException {
   /** Constructs a FacebookAuthorizationException with no additional information. */
   constructor() : super() {}
 

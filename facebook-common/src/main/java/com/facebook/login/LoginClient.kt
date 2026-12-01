@@ -36,6 +36,7 @@ import com.facebook.internal.Utility.readNonnullStringMapFromParcel
 import com.facebook.internal.Utility.writeNonnullStringMapToParcel
 import com.facebook.internal.Validate
 import com.facebook.internal.login.HttpsLoginAttempt
+import com.facebook.internal.login.HttpsLoginLinkHandling
 import java.lang.Exception
 import java.util.UUID
 import kotlin.jvm.JvmOverloads
@@ -374,6 +375,13 @@ open class LoginClient : Parcelable {
             "Register an exported com.facebook.internal.login.HttpsLoginRedirectActivity " +
                 "with DEFAULT and BROWSABLE intent categories for the configured HTTPS callback."))
         return true // Terminal configuration error; do not try another transport.
+      }
+      if (HttpsLoginLinkHandling.isExplicitlyDisabled(host)) {
+        complete(Result.createErrorResult(pendingRequest, "HTTPS login unavailable",
+            "Android 'Open supported links' is off for this app. Enable it in Android Settings: " +
+                "App info > Open by default > Open supported links, then retry.",
+            ERROR_CODE_APP_LINK_HANDLING_DISABLED))
+        return true // An explicitly disabled HTTPS return is terminal, not a transport fallback.
       }
     }
     if (handler.needsInternetPermission() && !checkInternetPermission()) {
@@ -857,6 +865,7 @@ open class LoginClient : Parcelable {
   }
 
   companion object {
+    internal const val ERROR_CODE_APP_LINK_HANDLING_DISABLED = "sdk_app_link_handling_disabled"
     private val TAG = LoginClient::class.java.simpleName
 
     @JvmStatic

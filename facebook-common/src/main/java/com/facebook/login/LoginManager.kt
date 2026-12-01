@@ -29,6 +29,7 @@ import com.facebook.AccessToken
 import com.facebook.AuthenticationToken
 import com.facebook.CallbackManager
 import com.facebook.FacebookActivity
+import com.facebook.FacebookAppLinkHandlingDisabledException
 import com.facebook.FacebookAuthorizationException
 import com.facebook.FacebookCallback
 import com.facebook.FacebookException
@@ -246,7 +247,11 @@ open class LoginManager() {
             accessToken = result.token
             authenticationToken = result.authenticationToken
           } else {
-            exception = FacebookAuthorizationException(result.errorMessage)
+            exception =
+                if (result.code == LoginClient.Result.Code.ERROR &&
+                    result.errorCode == LoginClient.ERROR_CODE_APP_LINK_HANDLING_DISABLED) {
+                  FacebookAppLinkHandlingDisabledException(result.errorMessage)
+                } else FacebookAuthorizationException(result.errorMessage)
           }
         } else if (resultCode == Activity.RESULT_CANCELED) {
           isCanceled = true
