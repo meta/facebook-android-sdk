@@ -45,6 +45,7 @@ import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import org.mockito.kotlin.mock
+import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
@@ -56,10 +57,10 @@ import org.robolectric.shadows.ShadowLooper
 @Config(application = Application::class, shadows = [HttpsLoginProviderTestHelper::class])
 class HttpsLoginBridgeTest : FacebookTestCase() {
   class ProbeClient(fragment: Fragment) : LoginClient(fragment) {
-    fun install(request: Request, handler: LoginMethodHandler) {
+    fun install(request: Request, handler: LoginMethodHandler, handlerIndex: Int = 0) {
       pendingRequest = request
       handlersToTry = arrayOf(handler)
-      setCurrentHandlerIndex(0)
+      setCurrentHandlerIndex(handlerIndex)
     }
   }
 
@@ -217,7 +218,7 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
     work.clear() // Never execute Profile/key/token/SDK network work in these framework tests.
   }
 
-  private fun arm(native: Boolean = false, https: Boolean = true, controlledExchange: Boolean = false) {
+  private fun prepareHost() {
     val controller = Robolectric.buildActivity(Host::class.java, Intent())
     val context = ApplicationProvider.getApplicationContext<Context>()
     shadowOf(controller.get()).setCallingActivity(ComponentName(context.packageName, "SyntheticCaller"))
@@ -228,6 +229,10 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
     client = fragment.loginClient as ProbeClient
     LoginClient::class.java.getDeclaredField("loginLogger").apply { isAccessible = true }
         .set(client, mock<LoginLogger>())
+  }
+
+  private fun arm(native: Boolean = false, https: Boolean = true, controlledExchange: Boolean = false) {
+    prepareHost()
     request = LoginClient.Request(LoginBehavior.NATIVE_WITH_FALLBACK, setOf("public_profile"),
         DefaultAudience.FRIENDS, "rerequest", AuthenticationTokenTestUtil.APP_ID,
         "overrideable-logger-id", nonce = UUID.randomUUID().toString(),
@@ -309,6 +314,120 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
     assertThat(incoming.extras).isNull()
     assertThat(shadowOf(receiver.get()).nextStartedActivity).isNull()
     receiver.destroy()
+  }
+
+  @Test
+  fun `Facebook HTTPS receiver preflight does not change Instagram handler selection`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val receiverIntent = Intent(Intent.ACTION_VIEW, Uri.parse(callback))
+        .addCategory(Intent.CATEGORY_DEFAULT).addCategory(Intent.CATEGORY_BROWSABLE)
+        .setPackage(context.packageName)
+    shadowOf(context.packageManager).setResolveInfosForIntent(receiverIntent, emptyList())
+    prepareHost()
+    request = LoginClient.Request(LoginBehavior.WEB_ONLY, setOf("public_profile"),
+        DefaultAudience.FRIENDS, "rerequest", AuthenticationTokenTestUtil.APP_ID,
+        "receiver-validation", targetApp = LoginTargetApp.INSTAGRAM, redirectURI = callback)
+    val igHandler = mock<CustomTabLoginMethodHandler>()
+    whenever(igHandler.tryAuthorize(request)).thenReturn(1)
+    whenever(igHandler.nameForLogging).thenReturn("custom_tab")
+    client.install(request, igHandler)
+    val completions = trackCompletions()
+    assertThat(client.tryCurrentHandler()).isTrue()
+    verify(igHandler).tryAuthorize(request)
+    assertThat(completions).isEmpty()
+  }
+
+  @Test
+  fun `valid HTTPS and legacy receiver setups still launch their requested handlers`() {
+    for (native in listOf(false, true)) {
+      for (https in listOf(true, false)) {
+        prepareHost()
+        request = LoginClient.Request(
+            if (native) LoginBehavior.KATANA_ONLY else LoginBehavior.WEB_ONLY,
+            setOf("public_profile"), DefaultAudience.FRIENDS, "rerequest",
+            AuthenticationTokenTestUtil.APP_ID, "receiver-validation",
+            redirectURI = if (https) callback else null)
+        handler = if (native) KatanaProxyLoginMethodHandler(client)
+            else CustomTabLoginMethodHandler(client)
+        client.install(request, handler)
+        val completions = trackCompletions()
+        assertThat(client.tryCurrentHandler()).isTrue()
+        val started = shadowOf(host).nextStartedActivityForResult
+        assertThat(started.intent.component?.className).isEqualTo(
+            if (native) "com.facebook.katana.ProxyAuth" else CustomTabMainActivity::class.java.name)
+        assertThat(client.httpsRedirectGeneration != null).isEqualTo(https)
+        assertThat(completions).isEmpty()
+        client.cancelCurrentHandler()
+        work.clear()
+      }
+    }
+  }
+
+  @Test
+  fun `invalid HTTPS receiver prevents CCT launch even when a legacy receiver remains`() {
+    rejectInvalidReceiver(native = false)
+  }
+
+  @Test
+  fun `invalid HTTPS receiver prevents native launch even when a legacy receiver remains`() {
+    rejectInvalidReceiver(native = true)
+  }
+
+  private fun rejectInvalidReceiver(native: Boolean) {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val pm = shadowOf(context.packageManager)
+    val receiverIntent = Intent(Intent.ACTION_VIEW, Uri.parse(callback))
+        .addCategory(Intent.CATEGORY_DEFAULT).addCategory(Intent.CATEGORY_BROWSABLE)
+        .setPackage(context.packageName)
+    val legacyUris = listOf("fb${AuthenticationTokenTestUtil.APP_ID}://authorize/",
+        "fbconnect://cct.${context.packageName}")
+    for (legacy in listOf(true, false)) {
+      for (receiver in listOf("missing", "private", "wrong-path")) {
+        pm.setResolveInfosForIntent(receiverIntent, emptyList())
+        if (receiver == "private") {
+          pm.setResolveInfosForIntent(receiverIntent, listOf(ResolveInfo().apply {
+            isDefault = true
+            activityInfo = ActivityInfo().apply {
+              name = HttpsLoginRedirectActivity::class.java.name
+              packageName = context.packageName
+              exported = false
+            }
+          }))
+        } else if (receiver == "wrong-path") {
+          resolve(Intent(receiverIntent).setData(Uri.parse("https://example.com/other")),
+              HttpsLoginRedirectActivity::class.java.name, context.packageName)
+        }
+        for (uri in legacyUris) {
+          val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uri))
+          pm.setResolveInfosForIntent(intent, emptyList())
+          if (legacy) resolve(intent, CustomTabActivity::class.java.name, context.packageName)
+        }
+        prepareHost()
+        request = LoginClient.Request(
+            if (native) LoginBehavior.KATANA_ONLY else LoginBehavior.WEB_ONLY,
+            setOf("public_profile"), DefaultAudience.FRIENDS, "rerequest",
+            AuthenticationTokenTestUtil.APP_ID, "receiver-validation", redirectURI = callback)
+        handler = if (native) KatanaProxyLoginMethodHandler(client)
+            else CustomTabLoginMethodHandler(client)
+        client.install(request, handler, handlerIndex = -1)
+        client.handlersToTry = arrayOf(handler,
+            if (native) CustomTabLoginMethodHandler(client) else KatanaProxyLoginMethodHandler(client))
+        val completions = trackCompletions()
+        client.tryNextHandler()
+        assertThat(shadowOf(host).nextStartedActivityForResult)
+            .describedAs("$receiver receiver, legacy=$legacy, native=$native")
+            .isNull()
+        assertThat(completions).hasSize(1)
+        assertThat(outcome().code).isEqualTo(LoginClient.Result.Code.ERROR)
+        assertThat(outcome().request).isSameAs(request)
+        assertThat(outcome().token).isNull()
+        assertThat(outcome().errorMessage).contains("HttpsLoginRedirectActivity")
+        assertThat(client.httpsRedirectGeneration).isNull()
+        assertThat(client.pendingRequest).isNull()
+        assertThat(appEvents()).containsExactly("error")
+        work.clear() // Do not execute SDK metadata/network work in the fixture.
+      }
+    }
   }
 
   @Test

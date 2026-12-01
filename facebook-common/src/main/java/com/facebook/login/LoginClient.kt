@@ -30,6 +30,7 @@ import com.facebook.FacebookSdk
 import com.facebook.appevents.AppEventsConstants
 import com.facebook.common.R
 import com.facebook.internal.CallbackManagerImpl
+import com.facebook.internal.CustomTabUtils
 import com.facebook.internal.Utility.logd
 import com.facebook.internal.Utility.readNonnullStringMapFromParcel
 import com.facebook.internal.Utility.writeNonnullStringMapToParcel
@@ -362,6 +363,19 @@ open class LoginClient : Parcelable {
 
   fun tryCurrentHandler(): Boolean {
     val handler = getCurrentHandler() ?: return false
+    val pendingRequest = pendingRequest ?: return false
+    val callback = pendingRequest.redirectURI
+    if (!pendingRequest.isInstagramLogin &&
+        (handler is CustomTabLoginMethodHandler || handler is NativeAppLoginMethodHandler) &&
+        Uri.parse(callback ?: "").scheme.equals("https", ignoreCase = true)) {
+      val host = activity ?: return false
+      if (!CustomTabUtils.hasHttpsLoginRedirectActivity(host, callback)) {
+        complete(Result.createErrorResult(pendingRequest, "Invalid HTTPS login configuration",
+            "Register an exported com.facebook.internal.login.HttpsLoginRedirectActivity " +
+                "with DEFAULT and BROWSABLE intent categories for the configured HTTPS callback."))
+        return true // Terminal configuration error; do not try another transport.
+      }
+    }
     if (handler.needsInternetPermission() && !checkInternetPermission()) {
       addLoggingExtra(
           LoginLogger.EVENT_EXTRAS_MISSING_INTERNET_PERMISSION,
@@ -369,7 +383,6 @@ open class LoginClient : Parcelable {
           false)
       return false
     }
-    val pendingRequest = pendingRequest ?: return false
     val numTried = handler.tryAuthorize(pendingRequest)
     numActivitiesReturned = 0
     if (numTried > 0) {
