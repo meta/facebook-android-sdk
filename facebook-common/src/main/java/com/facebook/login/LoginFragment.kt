@@ -192,7 +192,26 @@ open class LoginFragment : Fragment() {
     deferredNativeResult = null
     httpsHandler.removeCallbacksAndMessages(null)
     loginClient.cancelCurrentHandler()
+    completeAbandonedAndroidLvaLaunch()
     super.onDestroy()
+  }
+
+  // A system-initiated finish, such as the app icon clearing a single-task launcher's task, drops
+  // the host's result, so the caller gets a bare cancel. An Android SDK LVA launch still pending
+  // then ends here as a cancel: its record is cleared, so a late callback is rejected, and its
+  // method completion is logged with the arm. The host is already finishing, so the completion
+  // listener, which would set a result and finish it again, is dropped first.
+  private fun completeAbandonedAndroidLvaLaunch() {
+    val host = activity ?: return
+    if (!host.isFinishing || host.isChangingConfigurations) {
+      return
+    }
+    val pendingRequest = loginClient.pendingRequest ?: return
+    if (pendingRequest.androidLvaLaunchState == null) {
+      return
+    }
+    loginClient.onCompletedListener = null
+    loginClient.complete(LoginClient.Result.createCancelResult(pendingRequest, null))
   }
 
   override fun onCreateView(
