@@ -202,9 +202,13 @@ class CustomTabLoginMethodHandlerTest : LoginHandlerTestCase() {
      * mockChromeCustomTabsSupported re-mocks FacebookSdk with a mock activity as the context, so
      * this restores the app ID and gives the activity real SharedPreferences, then records [gate].
      */
-    private fun setUpAndroidLvaGate(gateKeepers: String) {
+    private fun setUpAndroidLvaGate(
+        gateKeepers: String,
+        visibleChromePackage: String? = CHROME_PACKAGE
+    ) {
         mockCustomTabRedirectActivity(true)
-        mockChromeCustomTabsSupported(true, CHROME_PACKAGE)
+        mockChromeCustomTabsSupported(
+            visibleChromePackage != null, visibleChromePackage ?: CHROME_PACKAGE)
         whenever(FacebookSdk.getApplicationId()).thenReturn(request.applicationId)
         val context: Context = ApplicationProvider.getApplicationContext()
         whenever(activity.getSharedPreferences(any(), any())).thenAnswer {
@@ -267,8 +271,10 @@ class CustomTabLoginMethodHandlerTest : LoginHandlerTestCase() {
      * version, an eligible device and a request with the default redirect. Only the default
      * redirect has a redirect activity, so the handler sends it.
      */
-    private fun setUpAndroidLvaLaunchInScope(): LoginClient.Request {
-        setUpAndroidLvaGate(gateOn)
+    private fun setUpAndroidLvaLaunchInScope(
+        visibleChromePackage: String? = CHROME_PACKAGE
+    ): LoginClient.Request {
+        setUpAndroidLvaGate(gateOn, visibleChromePackage)
         whenever(Validate.hasCustomTabRedirectActivity(anyOrNull(), anyOrNull())).thenAnswer {
             it.getArgument<String?>(1)?.startsWith("fbconnect://cct.") == true
         }
@@ -320,6 +326,8 @@ class CustomTabLoginMethodHandlerTest : LoginHandlerTestCase() {
         assertThat(params.getString("sso")).isEqualTo(CustomTabMainActivity.ANDROID_LVA_SSO)
         assertThat(params.getString("state")).isEqualTo(record.state)
         assertThat(params.getString("redirect_uri")).isEqualTo("fbconnect://cct.com.example.app")
+        assertThat(launch.getStringExtra(CustomTabMainActivity.EXTRA_CHROME_PACKAGE))
+            .isEqualTo(CHROME_PACKAGE)
         assertThat(launch.getStringExtra(CustomTabMainActivity.EXTRA_ANDROID_LVA_STATE))
             .isEqualTo(record.state)
         assertThat(launch.getStringExtra(CustomTabMainActivity.EXTRA_ANDROID_LVA_LAUNCH_NONCE))
@@ -367,6 +375,45 @@ class CustomTabLoginMethodHandlerTest : LoginHandlerTestCase() {
         assertThat(handler.tryAuthorize(request)).isEqualTo(1)
         assertUnenhanced(request)
         assertThat(AndroidLvaAttemptRecord.read()).isNull()
+    }
+
+    @Test
+    fun testTryAuthorizePinsAnAndroidLvaAttemptToChromeWhenNoChromeIsVisible() {
+        // API 30+: the host's package visibility hides Chrome's CustomTabsService.
+        val lvaRequest = setUpAndroidLvaLaunchInScope(visibleChromePackage = null)
+        val handler = CustomTabLoginMethodHandler(mockLoginClient)
+        assertThat(handler.tryAuthorize(lvaRequest)).isEqualTo(1)
+
+        val record = checkNotNull(AndroidLvaAttemptRecord.read())
+        val launch = startedCustomTabIntent()
+        val params = checkNotNull(launch.getBundleExtra(CustomTabMainActivity.EXTRA_PARAMS))
+        assertThat(params.getString("sso")).isEqualTo(CustomTabMainActivity.ANDROID_LVA_SSO)
+        assertThat(launch.getStringExtra(CustomTabMainActivity.EXTRA_CHROME_PACKAGE))
+            .isEqualTo(CHROME_PACKAGE)
+        assertThat(launch.getStringExtra(CustomTabMainActivity.EXTRA_ANDROID_LVA_STATE))
+            .isEqualTo(record.state)
+    }
+
+    @Test
+    fun testTryAuthorizeOutOfScopeWithNoChromeVisibleKeepsTheDefaultBrowser() {
+        setUpAndroidLvaLaunchInScope(visibleChromePackage = null)
+        val handler = CustomTabLoginMethodHandler(mockLoginClient)
+        // createRequest sets its own redirect URI, so the attempt is out of scope.
+        assertThat(handler.tryAuthorize(request)).isEqualTo(1)
+        assertUnenhanced(request)
+        val launch = startedCustomTabIntent()
+        assertThat(launch.getStringExtra(CustomTabMainActivity.EXTRA_CHROME_PACKAGE)).isNull()
+    }
+
+    @Test
+    fun testTryAuthorizeWithOnlyChromeBetaVisibleIsUnenhanced() {
+        val lvaRequest = setUpAndroidLvaLaunchInScope(visibleChromePackage = BETA_PACKAGE)
+        val handler = CustomTabLoginMethodHandler(mockLoginClient)
+        assertThat(handler.tryAuthorize(lvaRequest)).isEqualTo(1)
+        assertUnenhanced(lvaRequest)
+        val launch = startedCustomTabIntent()
+        assertThat(launch.getStringExtra(CustomTabMainActivity.EXTRA_CHROME_PACKAGE))
+            .isEqualTo(BETA_PACKAGE)
     }
 
     @Test

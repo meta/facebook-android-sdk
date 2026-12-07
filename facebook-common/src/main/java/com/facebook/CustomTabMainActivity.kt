@@ -33,6 +33,8 @@ import com.facebook.login.AndroidLvaPendingScreen
 import com.facebook.login.CustomTabLoginMethodHandler
 import com.facebook.login.LoginTargetApp
 import com.facebook.login.LoginTargetApp.Companion.fromString
+import org.json.JSONException
+import org.json.JSONObject
 
 class CustomTabMainActivity : Activity() {
   private var shouldCloseCustomTab = true
@@ -66,18 +68,22 @@ class CustomTabMainActivity : Activity() {
       return
     }
 
-    // Hosts using predictive back (opted in, or targeting API 36) never call onBackPressed.
-    if (androidLvaState != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-      Api33.registerBackCallback(this) { onAndroidLvaBack() }
-    }
-
     if (savedInstanceState == null) {
       val action = intent.getStringExtra(EXTRA_ACTION) ?: return
-      val couldOpenCustomTab =
+      var couldOpenCustomTab =
           openCustomTab(
               action,
               intent.getBundleExtra(EXTRA_PARAMS),
               sendToExternalDefaultHandler = androidLvaState != null)
+      val state = androidLvaState
+      if (!couldOpenCustomTab && state != null) {
+        // The LVA attempt is pinned to Chrome, which may be missing or disabled: open today's plain
+        // Custom Tab in the default browser instead.
+        val plainParameters = endAndroidLvaAttempt(state)
+        if (plainParameters != null) {
+          couldOpenCustomTab = openCustomTab(action, plainParameters, chromePackage = null)
+        }
+      }
       // The resume that immediately follows creation is not a return from the custom tab.
       shouldCloseCustomTab = false
       if (!couldOpenCustomTab) {
@@ -87,6 +93,12 @@ class CustomTabMainActivity : Activity() {
         finish()
         return
       }
+    }
+
+    // Hosts using predictive back (opted in, or targeting API 36) never call onBackPressed. After the
+    // launch, so an attempt that fell back to a plain tab keeps the ordinary Back.
+    if (androidLvaState != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      Api33.registerBackCallback(this) { onAndroidLvaBack() }
     }
 
     // A recreated Android SDK LVA activity waits on the pending screen instead of cancelling, so it
@@ -188,9 +200,9 @@ class CustomTabMainActivity : Activity() {
   private fun openCustomTab(
       action: String,
       parameters: Bundle?,
-      sendToExternalDefaultHandler: Boolean = false
+      sendToExternalDefaultHandler: Boolean = false,
+      chromePackage: String? = intent.getStringExtra(EXTRA_CHROME_PACKAGE)
   ): Boolean {
-    val chromePackage = intent.getStringExtra(EXTRA_CHROME_PACKAGE)
     val targetApp = fromString(intent.getStringExtra(EXTRA_TARGET_APP))
     val customTab: CustomTab =
         when (targetApp) {
@@ -287,6 +299,28 @@ class CustomTabMainActivity : Activity() {
     }
   }
 
+  /**
+   * Ends the LVA attempt whose first launch failed: clears its record, so this activity and its
+   * results no longer identify it, and returns the request's parameters without the LVA marker and
+   * mark, so its callback is an ordinary one. Null if the state can't be read.
+   */
+  private fun endAndroidLvaAttempt(state: String): Bundle? {
+    val plainState =
+        try {
+          JSONObject(state).apply { remove(AndroidLvaCallbackCheck.STATE_DISCRIMINATOR) }.toString()
+        } catch (e: JSONException) {
+          return null
+        }
+    AndroidLvaAttemptRecord.read()
+        ?.takeIf { it.state == state }
+        ?.let { AndroidLvaAttemptRecord.clearIf(it.state, it.version) }
+    androidLvaState = null
+    val parameters = Bundle(intent.getBundleExtra(EXTRA_PARAMS) ?: Bundle())
+    parameters.putString(ServerProtocol.DIALOG_PARAM_SSO_DEVICE, PLAIN_SSO)
+    parameters.putString(ServerProtocol.DIALOG_PARAM_STATE, plainState)
+    return parameters
+  }
+
   private fun unregisterRedirectReceiver() {
     redirectReceiver?.let {
       LocalBroadcastManager.getInstance(this@CustomTabMainActivity).unregisterReceiver(it)
@@ -349,6 +383,8 @@ class CustomTabMainActivity : Activity() {
     // LVA); Continue sends ANDROID_LVA_PACKAGE_ONLY_SSO (never routed). Both are closed strictly.
     internal const val ANDROID_LVA_SSO = "chrome_custom_tab_lva"
     internal const val ANDROID_LVA_PACKAGE_ONLY_SSO = "chrome_custom_tab_pkg"
+    // What every other Custom Tab login sends, including an LVA attempt whose Chrome launch failed.
+    private const val PLAIN_SSO = "chrome_custom_tab"
     // How long the pending screen waits on the first return of a launch before showing its
     // actions. A placeholder until devices measure the gap between the Custom Tab closing and full
     // Chrome covering this activity (design 5.1.4); a longer gap shows the actions briefly.

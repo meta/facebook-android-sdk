@@ -96,7 +96,11 @@ class CustomTabLoginMethodHandler : WebLoginMethodHandler {
     val intent = Intent(activity, CustomTabMainActivity::class.java)
     intent.putExtra(CustomTabMainActivity.EXTRA_ACTION, OAUTH_DIALOG)
     intent.putExtra(CustomTabMainActivity.EXTRA_PARAMS, parameters)
-    intent.putExtra(CustomTabMainActivity.EXTRA_CHROME_PACKAGE, chromePackage)
+    // An LVA attempt always opens in stable Chrome; CustomTabMainActivity retries a plain tab if
+    // that launch fails.
+    intent.putExtra(
+        CustomTabMainActivity.EXTRA_CHROME_PACKAGE,
+        if (androidLvaLaunch != null) AndroidLvaEligibility.CHROME_PACKAGE else chromePackage)
     intent.putExtra(CustomTabMainActivity.EXTRA_TARGET_APP, request.loginTargetApp.toString())
     if (androidLvaLaunch != null) {
       intent.putExtra(CustomTabMainActivity.EXTRA_ANDROID_LVA_STATE, androidLvaLaunch.state)
@@ -150,10 +154,12 @@ class CustomTabLoginMethodHandler : WebLoginMethodHandler {
       activity: Activity
   ): AndroidLvaAttemptRecord.Record? {
     val arm = request.androidLvaClientArm ?: return null
+    // On API 30+ the host usually can't see Chrome, so no visible Chrome package counts as stable
+    // Chrome; the launch is pinned to it (T301593589). A visible beta or dev Chrome stays out.
     if (!AndroidLvaEligibility.isInScope(
         request,
         parameters.getString(ServerProtocol.DIALOG_PARAM_REDIRECT_URI),
-        chromePackage,
+        chromePackage ?: AndroidLvaEligibility.CHROME_PACKAGE,
         activity.packageManager)) {
       return null
     }

@@ -24,8 +24,11 @@ import androidx.test.core.app.ApplicationProvider
 import com.facebook.common.R
 import com.facebook.internal.CustomTab
 import com.facebook.login.AndroidLvaAttemptRecord
+import com.facebook.login.AndroidLvaCallbackCheck
+import com.facebook.login.LoginLogger
 import java.util.concurrent.TimeUnit
 import org.assertj.core.api.Assertions.assertThat
+import org.json.JSONObject
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
@@ -51,6 +54,13 @@ import org.robolectric.android.controller.ActivityController
 class CustomTabMainActivityAndroidLvaTest : FacebookPowerMockTestCase() {
   companion object {
     const val STATE = "{\"lva\":1}"
+    // The handler's marked state: the request's own state, including its challenge, plus the mark.
+    const val CHALLENGE = "challenge1"
+    val MARKED_STATE =
+        JSONObject()
+            .put(LoginLogger.EVENT_PARAM_CHALLENGE, CHALLENGE)
+            .put(AndroidLvaCallbackCheck.STATE_DISCRIMINATOR, 1)
+            .toString()
     val MINUTE = TimeUnit.MINUTES.toMillis(1)
   }
 
@@ -513,18 +523,97 @@ class CustomTabMainActivityAndroidLvaTest : FacebookPowerMockTestCase() {
         .isEqualTo(record.launchNonce)
   }
 
-  @Test
-  fun `a failed first launch of an attempt in scope identifies its launch`() {
-    val record = checkNotNull(AndroidLvaAttemptRecord.launch(STATE, "logger1", "treatment"))
-    launchIntent.putExtra(CustomTabMainActivity.EXTRA_ANDROID_LVA_LAUNCH_NONCE, record.launchNonce)
-    doThrow(ActivityNotFoundException()).whenever(mockCustomTabsIntent).launchUrl(any(), any())
-    activityController = Robolectric.buildActivity(CustomTabMainActivity::class.java, launchIntent)
-    val activity = activityController.create(null).get()
+  /** One custom tab launch: its package, whether it asked for the external handler, and its URI. */
+  private data class Launch(val packageName: String?, val externalHandler: Boolean, val uri: Uri)
 
+  /** Records every launch; the first [failures] of them fail as if no browser could open them. */
+  private fun recordLaunches(failures: Int): List<Launch> {
+    val launches = mutableListOf<Launch>()
+    doAnswer {
+          val tabIntent = mockCustomTabsIntent.intent
+          launches.add(
+              Launch(
+                  tabIntent.`package`,
+                  tabIntent.getBooleanExtra(CustomTab.EXTRA_SEND_TO_EXTERNAL_DEFAULT_HANDLER, false),
+                  it.getArgument(1)))
+          tabIntent.removeExtra(CustomTab.EXTRA_SEND_TO_EXTERNAL_DEFAULT_HANDLER)
+          if (launches.size <= failures) throw ActivityNotFoundException()
+          null
+        }
+        .whenever(mockCustomTabsIntent)
+        .launchUrl(any(), any())
+    return launches
+  }
+
+  /** Creates the activity for a launched attempt with the handler's [MARKED_STATE]. */
+  private fun createWithLaunchNonce(): CustomTabMainActivity {
+    val record = checkNotNull(AndroidLvaAttemptRecord.launch(MARKED_STATE, "logger1", "treatment"))
+    launchIntent.putExtra(CustomTabMainActivity.EXTRA_ANDROID_LVA_STATE, MARKED_STATE)
+    launchIntent.putExtra(
+        CustomTabMainActivity.EXTRA_PARAMS,
+        Bundle().apply {
+          putString("sso", CustomTabMainActivity.ANDROID_LVA_SSO)
+          putString("state", MARKED_STATE)
+        })
+    launchIntent.putExtra(CustomTabMainActivity.EXTRA_ANDROID_LVA_LAUNCH_NONCE, record.launchNonce)
+    activityController = Robolectric.buildActivity(CustomTabMainActivity::class.java, launchIntent)
+    return activityController.create(null).get()
+  }
+
+  @Test
+  fun `a failed Chrome launch of an attempt in scope falls back to a plain custom tab`() {
+    val launches = recordLaunches(failures = 1)
+    val activity = createWithLaunchNonce()
+
+    assertThat(activity.isFinishing).isFalse
+    assertThat(launches).hasSize(2)
+    assertThat(launches[0].packageName).isEqualTo("com.android.chrome")
+    assertThat(launches[0].externalHandler).isTrue
+    val plain = launches[1]
+    assertThat(plain.packageName).isNull()
+    assertThat(plain.externalHandler).isFalse
+    assertThat(plain.uri.getQueryParameter("sso")).isEqualTo("chrome_custom_tab")
+    // Only the mark is removed: the challenge an ordinary callback must match survives.
+    val plainState = JSONObject(checkNotNull(plain.uri.getQueryParameter("state")))
+    assertThat(plainState.has(AndroidLvaCallbackCheck.STATE_DISCRIMINATOR)).isFalse
+    assertThat(plainState.getString(LoginLogger.EVENT_PARAM_CHALLENGE)).isEqualTo(CHALLENGE)
+    assertThat(plainState.length()).isEqualTo(1)
+    assertThat(AndroidLvaAttemptRecord.read()).isNull()
+
+    // The plain attempt behaves as today: a return without a result cancels, with no launch extras.
+    activityController.resume().pause().resume()
+    assertThat(activity.isFinishing).isTrue
+    val result = Shadows.shadowOf(activity).resultIntent
+    assertThat(Shadows.shadowOf(activity).resultCode).isEqualTo(Activity.RESULT_CANCELED)
+    assertThat(result?.hasExtra(AndroidLvaAttemptRecord.RESULT_EXTRA_STATE) ?: false).isFalse
+  }
+
+  @Test
+  fun `a failed plain fallback reports no browser, for an attempt that has ended`() {
+    val launches = recordLaunches(failures = 2)
+    val activity = createWithLaunchNonce()
+
+    assertThat(launches).hasSize(2)
+    assertThat(activity.isFinishing).isTrue
     val result = Shadows.shadowOf(activity).resultIntent
     assertThat(result.getBooleanExtra(CustomTabMainActivity.NO_ACTIVITY_EXCEPTION, false)).isTrue
-    assertThat(result.getStringExtra(AndroidLvaAttemptRecord.RESULT_EXTRA_LAUNCH_NONCE))
-        .isEqualTo(record.launchNonce)
+    assertThat(result.hasExtra(AndroidLvaAttemptRecord.RESULT_EXTRA_LAUNCH_NONCE)).isFalse
+    assertThat(AndroidLvaAttemptRecord.read()).isNull()
+  }
+
+  @Test
+  fun `a failed ordinary launch doesn't retry`() {
+    launchIntent.removeExtra(CustomTabMainActivity.EXTRA_ANDROID_LVA_STATE)
+    val launches = recordLaunches(failures = 1)
+    val activity =
+        Robolectric.buildActivity(CustomTabMainActivity::class.java, launchIntent).create(null).get()
+
+    assertThat(launches).hasSize(1)
+    assertThat(
+            Shadows.shadowOf(activity)
+                .resultIntent
+                .getBooleanExtra(CustomTabMainActivity.NO_ACTIVITY_EXCEPTION, false))
+        .isTrue
   }
 
   @Test
