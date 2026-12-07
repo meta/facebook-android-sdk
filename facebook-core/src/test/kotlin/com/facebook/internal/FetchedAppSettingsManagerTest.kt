@@ -8,16 +8,35 @@
 
 package com.facebook.internal
 
+import android.content.Context
+import android.content.SharedPreferences
+import androidx.test.core.app.ApplicationProvider
 import com.facebook.FacebookPowerMockTestCase
+import com.facebook.FacebookSdk
+import com.facebook.GraphRequest
+import com.facebook.GraphResponse
 import java.util.EnumSet
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicReference
 import org.assertj.core.api.Assertions.assertThat
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.mockito.kotlin.any
+import org.mockito.kotlin.anyOrNull
+import org.mockito.kotlin.mock
+import org.mockito.kotlin.whenever
+import org.powermock.api.mockito.PowerMockito.mockStatic
+import org.powermock.core.classloader.annotations.PrepareForTest
+import org.powermock.reflect.Whitebox
 
+@PrepareForTest(FacebookSdk::class)
 class FetchedAppSettingsManagerTest : FacebookPowerMockTestCase() {
+    private val scheduled = mutableListOf<Runnable>()
+
     private val validJson =
         "{\n" +
                 "  \"supports_implicit_sdk_logging\": true,\n" +
@@ -165,5 +184,97 @@ class FetchedAppSettingsManagerTest : FacebookPowerMockTestCase() {
             result.sessionTimeoutInSeconds
         ) // will cast to int even tho its float/double
         assertEquals("", result.smartLoginMenuIconURL)
+    }
+
+    @Test
+    fun `a failed fetch keeps the cached settings in memory and on disk`() {
+        val prefs = mockSdkWithFailedSettingsFetch()
+        prefs.edit().putString(SETTINGS_KEY, validJson).commit()
+
+        FetchedAppSettingsManager.loadAppSettingsAsync()
+        scheduled.first().run()
+
+        assertThat(prefs.getString(SETTINGS_KEY, null)).isEqualTo(validJson)
+        val settings = FetchedAppSettingsManager.getAppSettingsWithoutQuery(APP_ID)
+        assertEquals(
+            JSONArray(listOf("test_event_for_block_list_1", "test_event_for_block_list_2")),
+            settings?.blocklistEvents
+        )
+    }
+
+    @Test
+    fun `a failed fetch with nothing cached loads the defaults and persists nothing`() {
+        val prefs = mockSdkWithFailedSettingsFetch()
+
+        FetchedAppSettingsManager.loadAppSettingsAsync()
+        scheduled.first().run()
+
+        assertThat(FetchedAppSettingsManager.getAppSettingsWithoutQuery(APP_ID)).isNotNull
+        assertThat(prefs.getString(SETTINGS_KEY, null)).isNull()
+    }
+
+    @Test
+    fun `a failed forced requery keeps the settings already loaded`() {
+        mockSdkWithFailedSettingsFetch()
+        val loaded = FetchedAppSettingsManager.parseAppSettingsFromJSON(APP_ID, JSONObject(validJson))
+
+        val result = FetchedAppSettingsManager.queryAppSettings(APP_ID, true)
+
+        assertThat(result).isSameAs(loaded)
+        assertThat(FetchedAppSettingsManager.getAppSettingsWithoutQuery(APP_ID)).isSameAs(loaded)
+    }
+
+    @Test
+    fun `a failed query before the async load uses the cached settings`() {
+        val prefs = mockSdkWithFailedSettingsFetch()
+        prefs.edit().putString(SETTINGS_KEY, validJson).commit()
+
+        val result = FetchedAppSettingsManager.queryAppSettings(APP_ID, false)
+
+        val blocklist =
+            JSONArray(listOf("test_event_for_block_list_1", "test_event_for_block_list_2"))
+        assertEquals(blocklist, result?.blocklistEvents)
+        // The async load sees settings already loaded and skips the cache; they must be the cached ones.
+        FetchedAppSettingsManager.loadAppSettingsAsync()
+        assertThat(scheduled).isEmpty()
+        assertEquals(
+            blocklist, FetchedAppSettingsManager.getAppSettingsWithoutQuery(APP_ID)?.blocklistEvents
+        )
+    }
+
+    // Every settings request fails without a body, as offline, and the manager starts empty.
+    private fun mockSdkWithFailedSettingsFetch(): SharedPreferences {
+        mockStatic(FacebookSdk::class.java)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        whenever(FacebookSdk.isInitialized()).thenReturn(true)
+        whenever(FacebookSdk.getApplicationId()).thenReturn(APP_ID)
+        whenever(FacebookSdk.getApplicationContext()).thenReturn(context)
+        whenever(FacebookSdk.getExecutor()).thenReturn(Executor { scheduled.add(it) })
+
+        val mockRequest = mock<GraphRequest>()
+        whenever(mockRequest.executeAndWait()).thenReturn(mock<GraphResponse>())
+        val mockCompanion = mock<GraphRequest.Companion>()
+        whenever(mockCompanion.newGraphPathRequest(anyOrNull(), any(), anyOrNull()))
+            .thenReturn(mockRequest)
+        Whitebox.setInternalState(GraphRequest::class.java, "Companion", mockCompanion)
+
+        Whitebox.setInternalState(
+            FetchedAppSettingsManager::class.java,
+            "fetchedAppSettings",
+            ConcurrentHashMap<String, FetchedAppSettings>()
+        )
+        Whitebox.setInternalState(
+            FetchedAppSettingsManager::class.java,
+            "loadingState",
+            AtomicReference(FetchedAppSettingsManager.FetchAppSettingState.NOT_LOADED)
+        )
+        return context.getSharedPreferences(
+            "com.facebook.internal.preferences.APP_SETTINGS", Context.MODE_PRIVATE
+        )
+    }
+
+    companion object {
+        private const val APP_ID = "123"
+        private const val SETTINGS_KEY = "com.facebook.internal.APP_SETTINGS.$APP_ID"
     }
 }

@@ -144,23 +144,16 @@ object FetchedAppSettingsManager {
             try {
             val sharedPrefs =
                 context.getSharedPreferences(APP_SETTINGS_PREFS_STORE, Context.MODE_PRIVATE)
-            val settingsJSONString = sharedPrefs.getString(settingsKey, null)
-            var appSettings: FetchedAppSettings? = null
-            if (!Utility.isNullOrEmpty(settingsJSONString)) {
-                checkNotNull(settingsJSONString)
-                var settingsJSON: JSONObject? = null
-                try {
-                    settingsJSON = JSONObject(settingsJSONString)
-                } catch (je: JSONException) {
-                    Utility.logd(Utility.LOG_TAG, je)
-                }
-                if (settingsJSON != null) {
-                    appSettings = parseAppSettingsFromJSON(applicationId, settingsJSON)
-                }
-            }
+            val appSettings = loadCachedAppSettings(applicationId)
             val resultJSON = getAppSettingsQueryResponse()
-            parseAppSettingsFromJSON(applicationId, resultJSON)
-            sharedPrefs.edit().putString(settingsKey, resultJSON.toString()).apply()
+            // A failed fetch returns {}: keep the cached settings, in memory and on disk, so a
+            // cold start offline doesn't run on defaults (for example, empty integrity rules).
+            if (resultJSON.length() != 0 || appSettings == null) {
+                parseAppSettingsFromJSON(applicationId, resultJSON)
+            }
+            if (resultJSON.length() != 0) {
+                sharedPrefs.edit().putString(settingsKey, resultJSON.toString()).apply()
+            }
 
             // Print log to notify developers to upgrade SDK when version is too old
             if (appSettings != null) {
@@ -270,12 +263,37 @@ object FetchedAppSettingsManager {
             return fetchedAppSettings[applicationId]
         }
         val response = getAppSettingsQueryResponse()
-        val fetchedAppSettings = parseAppSettingsFromJSON(applicationId, response)
+        // A failed fetch returns {}: keep the settings already loaded, else the cached ones. This
+        // can run before loadAppSettingsAsync, which then skips the cache once settings are loaded.
+        val fetchedAppSettings =
+            if (response.length() == 0) {
+                fetchedAppSettings[applicationId]
+                    ?: loadCachedAppSettings(applicationId)
+                    ?: parseAppSettingsFromJSON(applicationId, response)
+            } else {
+                parseAppSettingsFromJSON(applicationId, response)
+            }
         if (applicationId == FacebookSdk.getApplicationId()) {
             loadingState.set(FetchAppSettingState.SUCCESS)
             pollCallbacks()
         }
         return fetchedAppSettings
+    }
+
+    private fun loadCachedAppSettings(applicationId: String): FetchedAppSettings? {
+        val settingsJSONString =
+            FacebookSdk.getApplicationContext()
+                .getSharedPreferences(APP_SETTINGS_PREFS_STORE, Context.MODE_PRIVATE)
+                .getString(String.format(APP_SETTINGS_PREFS_KEY_FORMAT, applicationId), null)
+        if (Utility.isNullOrEmpty(settingsJSONString)) {
+            return null
+        }
+        return try {
+            parseAppSettingsFromJSON(applicationId, JSONObject(checkNotNull(settingsJSONString)))
+        } catch (je: JSONException) {
+            Utility.logd(Utility.LOG_TAG, je)
+            null
+        }
     }
 
     internal fun parseAppSettingsFromJSON(
