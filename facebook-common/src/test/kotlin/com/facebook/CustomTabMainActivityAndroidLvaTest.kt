@@ -11,6 +11,7 @@ package com.facebook
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -23,12 +24,15 @@ import androidx.localbroadcastmanager.content.LocalBroadcastManager
 import androidx.test.core.app.ApplicationProvider
 import com.facebook.common.R
 import com.facebook.internal.CustomTab
+import com.facebook.internal.ServerProtocol
+import com.facebook.internal.login.HttpsLoginAttempt
 import com.facebook.login.AndroidLvaAttemptRecord
 import com.facebook.login.AndroidLvaCallbackCheck
 import com.facebook.login.LoginLogger
 import java.util.concurrent.TimeUnit
 import org.assertj.core.api.Assertions.assertThat
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
@@ -62,6 +66,7 @@ class CustomTabMainActivityAndroidLvaTest : FacebookPowerMockTestCase() {
             .put(AndroidLvaCallbackCheck.STATE_DISCRIMINATOR, 1)
             .toString()
     val MINUTE = TimeUnit.MINUTES.toMillis(1)
+    const val HTTPS_CALLBACK = "https://example.com/login/callback"
   }
 
   private lateinit var context: Context
@@ -69,6 +74,11 @@ class CustomTabMainActivityAndroidLvaTest : FacebookPowerMockTestCase() {
   private lateinit var launchIntent: Intent
   private lateinit var mockCustomTabsIntent: CustomTabsIntent
   private lateinit var mockLocalBroadcastManager: LocalBroadcastManager
+
+  @After
+  fun resetHttpsLoginAttempt() {
+    HttpsLoginAttempt.resetForTests()
+  }
 
   override fun setup() {
     super.setup()
@@ -199,6 +209,67 @@ class CustomTabMainActivityAndroidLvaTest : FacebookPowerMockTestCase() {
         .isEqualTo(AndroidLvaAttemptRecord.Phase.PENDING)
     // Continue is never routed, so a return from it is the user's: the actions show at once.
     assertThat(activity.actionsShown()).isTrue
+  }
+
+  /** Gives the attempt an HTTPS callback, whose receiver is armed at HTTPS time 0. */
+  private fun armHttpsCallback() {
+    launchIntent.putExtra(
+        CustomTabMainActivity.EXTRA_PARAMS,
+        Bundle().apply {
+          putString("sso", CustomTabMainActivity.ANDROID_LVA_SSO)
+          putString(ServerProtocol.DIALOG_PARAM_REDIRECT_URI, HTTPS_CALLBACK)
+          putString(ServerProtocol.DIALOG_PARAM_STATE, STATE)
+        })
+    setHttpsClock(0L)
+    checkNotNull(
+        HttpsLoginAttempt.arm(
+            "logger1",
+            "1234",
+            HTTPS_CALLBACK,
+            STATE,
+            ComponentName(context, FacebookActivity::class.java)))
+  }
+
+  // A lambda inside a test named with spaces compiles to a class name PowerMock can't transform.
+  private fun setHttpsClock(time: Long) {
+    HttpsLoginAttempt.elapsedTime = { time }
+  }
+
+  private fun httpsResult() =
+      "$HTTPS_CALLBACK?state=${Uri.encode(STATE)}&error=access_denied"
+
+  @Test
+  fun `Continue keeps an HTTPS callback and renews its receiver`() {
+    armHttpsCallback()
+    launchRecord()
+    val activity = returnAndShowActions()
+
+    setHttpsClock(HttpsLoginAttempt.TIMEOUT_MS - 1)
+    activity.pendingButton(R.id.com_facebook_android_lva_pending_continue).performClick()
+    val uris = argumentCaptor<Uri>()
+    verify(mockCustomTabsIntent, times(2)).launchUrl(eq(activity), uris.capture())
+    assertThat(uris.secondValue.getQueryParameter("sso")).isEqualTo("chrome_custom_tab_pkg")
+    assertThat(uris.secondValue.getQueryParameter(ServerProtocol.DIALOG_PARAM_REDIRECT_URI))
+        .isEqualTo(HTTPS_CALLBACK)
+    assertThat(uris.secondValue.getQueryParameter(ServerProtocol.DIALOG_PARAM_STATE))
+        .isEqualTo(STATE)
+
+    // Past the first window, the retry's result is still received.
+    setHttpsClock(HttpsLoginAttempt.TIMEOUT_MS + MINUTE)
+    assertThat(HttpsLoginAttempt.receive(Intent.ACTION_VIEW, httpsResult(), "1234")).isNotNull
+  }
+
+  @Test
+  fun `Continue cancels once the HTTPS receiver has expired`() {
+    armHttpsCallback()
+    launchRecord()
+    val activity = returnAndShowActions()
+
+    setHttpsClock(HttpsLoginAttempt.TIMEOUT_MS)
+    activity.pendingButton(R.id.com_facebook_android_lva_pending_continue).performClick()
+    assertThat(launches()).isEqualTo(1)
+    assertThat(activity.isFinishing).isTrue
+    assertThat(Shadows.shadowOf(activity).resultCode).isEqualTo(Activity.RESULT_CANCELED)
   }
 
   @Test
@@ -546,7 +617,7 @@ class CustomTabMainActivityAndroidLvaTest : FacebookPowerMockTestCase() {
   }
 
   /** Creates the activity for a launched attempt with the handler's [MARKED_STATE]. */
-  private fun createWithLaunchNonce(): CustomTabMainActivity {
+  private fun createWithLaunchNonce(redirectUri: String? = null): CustomTabMainActivity {
     val record = checkNotNull(AndroidLvaAttemptRecord.launch(MARKED_STATE, "logger1", "treatment"))
     launchIntent.putExtra(CustomTabMainActivity.EXTRA_ANDROID_LVA_STATE, MARKED_STATE)
     launchIntent.putExtra(
@@ -554,6 +625,7 @@ class CustomTabMainActivityAndroidLvaTest : FacebookPowerMockTestCase() {
         Bundle().apply {
           putString("sso", CustomTabMainActivity.ANDROID_LVA_SSO)
           putString("state", MARKED_STATE)
+          redirectUri?.let { putString(ServerProtocol.DIALOG_PARAM_REDIRECT_URI, it) }
         })
     launchIntent.putExtra(CustomTabMainActivity.EXTRA_ANDROID_LVA_LAUNCH_NONCE, record.launchNonce)
     activityController = Robolectric.buildActivity(CustomTabMainActivity::class.java, launchIntent)
@@ -586,6 +658,44 @@ class CustomTabMainActivityAndroidLvaTest : FacebookPowerMockTestCase() {
     val result = Shadows.shadowOf(activity).resultIntent
     assertThat(Shadows.shadowOf(activity).resultCode).isEqualTo(Activity.RESULT_CANCELED)
     assertThat(result?.hasExtra(AndroidLvaAttemptRecord.RESULT_EXTRA_STATE) ?: false).isFalse
+  }
+
+  @Test
+  fun `a failed Chrome launch moves the HTTPS receiver to the plain fallback's state`() {
+    val launches = recordLaunches(failures = 1)
+    setHttpsClock(0L)
+    checkNotNull(
+        HttpsLoginAttempt.arm(
+            "logger1",
+            "1234",
+            HTTPS_CALLBACK,
+            MARKED_STATE,
+            ComponentName(context, FacebookActivity::class.java)))
+    val activity = createWithLaunchNonce(HTTPS_CALLBACK)
+
+    assertThat(activity.isFinishing).isFalse
+    assertThat(launches).hasSize(2)
+    val plain = launches[1].uri
+    assertThat(plain.getQueryParameter(ServerProtocol.DIALOG_PARAM_REDIRECT_URI))
+        .isEqualTo(HTTPS_CALLBACK)
+    val plainState = checkNotNull(plain.getQueryParameter(ServerProtocol.DIALOG_PARAM_STATE))
+    assertThat(plainState).isNotEqualTo(MARKED_STATE)
+    val result = "$HTTPS_CALLBACK?state=${Uri.encode(plainState)}&error=access_denied"
+    assertThat(HttpsLoginAttempt.receive(Intent.ACTION_VIEW, result, "1234")).isNotNull
+  }
+
+  @Test
+  fun `a failed Chrome launch without its HTTPS receiver opens no plain tab`() {
+    val launches = recordLaunches(failures = 1)
+    val activity = createWithLaunchNonce(HTTPS_CALLBACK)
+
+    assertThat(launches).hasSize(1)
+    assertThat(activity.isFinishing).isTrue
+    assertThat(
+            Shadows.shadowOf(activity)
+                .resultIntent
+                .getBooleanExtra(CustomTabMainActivity.NO_ACTIVITY_EXCEPTION, false))
+        .isTrue
   }
 
   @Test

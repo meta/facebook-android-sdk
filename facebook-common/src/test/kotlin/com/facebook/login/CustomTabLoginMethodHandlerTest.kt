@@ -361,17 +361,18 @@ class CustomTabLoginMethodHandlerTest : LoginHandlerTestCase() {
         setUpAndroidLvaLaunchInScope()
         AndroidLvaAttemptRecord.launch("{\"lva\":1}", "older", AndroidLvaClientArm.TREATMENT)
         val handler = CustomTabLoginMethodHandler(mockLoginClient)
-        // createRequest sets its own redirect URI, so the attempt is out of scope.
+        request.redirectURI = CUSTOM_SCHEME_REDIRECT
         assertThat(handler.tryAuthorize(request)).isEqualTo(1)
         assertUnenhanced(request)
         assertThat(AndroidLvaAttemptRecord.read()).isNull()
     }
 
     @Test
-    fun testTryAuthorizeWithADeveloperRedirectIsUnenhanced() {
+    fun testTryAuthorizeWithACustomSchemeDeveloperRedirectIsUnenhanced() {
         setUpAndroidLvaLaunchInScope()
         val handler = CustomTabLoginMethodHandler(mockLoginClient)
-        // createRequest sets its own redirect URI.
+        // Only the default callback or the request's own HTTPS callback is in scope.
+        request.redirectURI = CUSTOM_SCHEME_REDIRECT
         assertThat(handler.tryAuthorize(request)).isEqualTo(1)
         assertUnenhanced(request)
         assertThat(AndroidLvaAttemptRecord.read()).isNull()
@@ -398,7 +399,7 @@ class CustomTabLoginMethodHandlerTest : LoginHandlerTestCase() {
     fun testTryAuthorizeOutOfScopeWithNoChromeVisibleKeepsTheDefaultBrowser() {
         setUpAndroidLvaLaunchInScope(visibleChromePackage = null)
         val handler = CustomTabLoginMethodHandler(mockLoginClient)
-        // createRequest sets its own redirect URI, so the attempt is out of scope.
+        request.redirectURI = CUSTOM_SCHEME_REDIRECT
         assertThat(handler.tryAuthorize(request)).isEqualTo(1)
         assertUnenhanced(request)
         val launch = startedCustomTabIntent()
@@ -846,5 +847,6 @@ class CustomTabLoginMethodHandlerTest : LoginHandlerTestCase() {
         private const val CHROME_PACKAGE = "com.android.chrome"
         private const val DEV_PACKAGE = "com.chrome.dev"
         private const val BETA_PACKAGE = "com.chrome.beta"
+        private const val CUSTOM_SCHEME_REDIRECT = "myapp://login"
     }
 }

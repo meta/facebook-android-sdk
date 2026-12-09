@@ -27,6 +27,7 @@ import com.facebook.internal.InstagramCustomTab
 import com.facebook.internal.NativeProtocol.createProtocolResultIntent
 import com.facebook.internal.ServerProtocol
 import com.facebook.internal.Utility.parseUrlQueryString
+import com.facebook.internal.login.HttpsLoginAttempt
 import com.facebook.login.AndroidLvaAttemptRecord
 import com.facebook.login.AndroidLvaCallbackCheck
 import com.facebook.login.AndroidLvaPendingScreen
@@ -280,15 +281,21 @@ class CustomTabMainActivity : Activity() {
 
   /**
    * Continue reopens the same request, with the same state and logger ID, in a fresh launch window
-   * and as chrome_custom_tab_pkg, so the server never routes it to LVA.
+   * and as chrome_custom_tab_pkg, so the server never routes it to LVA. An HTTPS callback must
+   * still have its receiver, which gets a fresh window too; otherwise Continue cancels.
    */
   private fun onAndroidLvaContinue(state: String, version: Int) {
     val action = intent.getStringExtra(EXTRA_ACTION)
-    if (action == null || AndroidLvaAttemptRecord.continueLaunch(state, version) == null) {
+    val parameters = Bundle(intent.getBundleExtra(EXTRA_PARAMS) ?: Bundle())
+    val redirectUri = parameters.getString(ServerProtocol.DIALOG_PARAM_REDIRECT_URI)
+    if (action == null ||
+        (redirectUri != null &&
+            HttpsLoginAttempt.isHttps(redirectUri) &&
+            !HttpsLoginAttempt.renew(redirectUri, state)) ||
+        AndroidLvaAttemptRecord.continueLaunch(state, version) == null) {
       sendResult(RESULT_CANCELED, null)
       return
     }
-    val parameters = Bundle(intent.getBundleExtra(EXTRA_PARAMS) ?: Bundle())
     parameters.putString(ServerProtocol.DIALOG_PARAM_SSO_DEVICE, ANDROID_LVA_PACKAGE_ONLY_SSO)
     // The activity is already resumed, so the next resume is the return from this custom tab and
     // must count as a resume without a result (shouldCloseCustomTab stays true).
@@ -302,7 +309,8 @@ class CustomTabMainActivity : Activity() {
   /**
    * Ends the LVA attempt whose first launch failed: clears its record, so this activity and its
    * results no longer identify it, and returns the request's parameters without the LVA marker and
-   * mark, so its callback is an ordinary one. Null if the state can't be read.
+   * mark, so its callback is an ordinary one. An HTTPS callback's receiver is moved to that state.
+   * Null if the state can't be read, or an HTTPS callback has no waiting receiver.
    */
   private fun endAndroidLvaAttempt(state: String): Bundle? {
     val plainState =
@@ -311,11 +319,17 @@ class CustomTabMainActivity : Activity() {
         } catch (e: JSONException) {
           return null
         }
+    val parameters = Bundle(intent.getBundleExtra(EXTRA_PARAMS) ?: Bundle())
+    val redirectUri = parameters.getString(ServerProtocol.DIALOG_PARAM_REDIRECT_URI)
+    if (redirectUri != null &&
+        HttpsLoginAttempt.isHttps(redirectUri) &&
+        !HttpsLoginAttempt.renew(redirectUri, state, plainState)) {
+      return null
+    }
     AndroidLvaAttemptRecord.read()
         ?.takeIf { it.state == state }
         ?.let { AndroidLvaAttemptRecord.clearIf(it.state, it.version) }
     androidLvaState = null
-    val parameters = Bundle(intent.getBundleExtra(EXTRA_PARAMS) ?: Bundle())
     parameters.putString(ServerProtocol.DIALOG_PARAM_SSO_DEVICE, PLAIN_SSO)
     parameters.putString(ServerProtocol.DIALOG_PARAM_STATE, plainState)
     return parameters

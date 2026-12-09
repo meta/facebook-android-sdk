@@ -15,6 +15,7 @@ import com.facebook.AccessToken
 import com.facebook.FacebookSdk
 import com.facebook.internal.CustomTabUtils
 import com.facebook.internal.ServerProtocol
+import com.facebook.internal.login.HttpsLoginAttempt
 
 /**
  * The client checks that decide whether a treatment attempt of Android SDK Login Via App (LVA) is
@@ -58,8 +59,10 @@ internal object AndroidLvaEligibility {
   private fun isOrdinaryFacebookLogin(request: LoginClient.Request, redirectUri: String?): Boolean =
       request.androidLvaClientArm == AndroidLvaClientArm.TREATMENT &&
           request.loginTargetApp == LoginTargetApp.FACEBOOK &&
-          // The default callback, so no developer redirect or intentUriPackageTarget.
-          redirectUri == CustomTabUtils.getDefaultRedirectURI() &&
+          // The default callback or the request's own HTTPS callback, so no other developer
+          // redirect or intentUriPackageTarget.
+          (redirectUri == CustomTabUtils.getDefaultRedirectURI() ||
+              (redirectUri == request.redirectURI && HttpsLoginAttempt.isHttps(redirectUri))) &&
           // No auth_type other than the SDK's default rerequest, and no actual re-request.
           (request.authType.isEmpty() ||
               request.authType == ServerProtocol.DIALOG_REREQUEST_AUTH_TYPE) &&

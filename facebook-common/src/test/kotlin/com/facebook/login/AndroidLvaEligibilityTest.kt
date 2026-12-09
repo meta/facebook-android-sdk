@@ -122,8 +122,21 @@ class AndroidLvaEligibilityTest : FacebookPowerMockTestCase() {
   }
 
   @Test
-  fun `only the default callback is in scope`() {
-    assertThat(isInScope(redirectUri = "https://example.com/callback")).isFalse
+  fun `the request's own HTTPS callback is in scope`() {
+    val callback = "https://example.com/callback"
+    assertThat(isInScope(request().apply { redirectURI = callback }, redirectUri = callback)).isTrue
+  }
+
+  @Test
+  fun `no other callback is in scope`() {
+    val callback = "https://example.com/callback"
+    // An HTTPS callback the request didn't configure, or one HTTPS login can't receive.
+    assertThat(isInScope(redirectUri = callback)).isFalse
+    assertThat(isInScope(request().apply { redirectURI = callback }, redirectUri = "$callback/x"))
+        .isFalse
+    for (other in listOf("$callback?x=1", "http://example.com/callback")) {
+      assertThat(isInScope(request().apply { redirectURI = other }, redirectUri = other)).isFalse
+    }
     assertThat(isInScope(redirectUri = "intent://${context.packageName}")).isFalse
     assertThat(isInScope(redirectUri = "$defaultRedirect/custom")).isFalse
     assertThat(isInScope(redirectUri = null)).isFalse

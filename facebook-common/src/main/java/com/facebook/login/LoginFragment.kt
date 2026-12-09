@@ -92,10 +92,19 @@ open class LoginFragment : Fragment() {
     }
     httpsPendingView = pendingView
     root.addView(pendingView)
+    scheduleHttpsTimeout(generation, record.deadline)
+  }
+
+  /** Cancels at the attempt's deadline, which LVA's Continue may have renewed since. */
+  private fun scheduleHttpsTimeout(generation: String, deadline: Long) {
     httpsTimeout?.let { httpsHandler.removeCallbacks(it) }
-    val timeout = Runnable { loginClient.cancelHttpsRedirect(generation) }
+    val timeout = Runnable {
+      val record = HttpsLoginAttempt.read(generation)
+      if (record == null) loginClient.cancelHttpsRedirect(generation)
+      else scheduleHttpsTimeout(generation, record.deadline)
+    }
     httpsTimeout = timeout
-    httpsHandler.postDelayed(timeout, (record.deadline - android.os.SystemClock.elapsedRealtime())
+    httpsHandler.postDelayed(timeout, (deadline - android.os.SystemClock.elapsedRealtime())
         .coerceAtLeast(0))
   }
 

@@ -103,6 +103,34 @@ class HttpsLoginAttemptTest : FacebookTestCase() {
   }
 
   @Test
+  fun `renew extends only the waiting launch with the same callback and state`() {
+    val generation = arm()
+    assertThat(HttpsLoginAttempt.renew("$callback/other", state)).isFalse()
+    assertThat(HttpsLoginAttempt.renew(callback, "other-state")).isFalse()
+    now += HttpsLoginAttempt.TIMEOUT_MS - 1
+    assertThat(HttpsLoginAttempt.renew(callback, state)).isTrue()
+    now += HttpsLoginAttempt.TIMEOUT_MS - 1
+    assertThat(HttpsLoginAttempt.read(generation)).isNotNull()
+    assertThat(HttpsLoginAttempt.receive(Intent.ACTION_VIEW, result(), "123")).isNotNull()
+    assertThat(HttpsLoginAttempt.renew(callback, state)).isFalse()
+    now += HttpsLoginAttempt.TIMEOUT_MS
+    assertThat(HttpsLoginAttempt.renew(callback, state)).isFalse()
+  }
+
+  @Test
+  fun `renew moves the waiting launch to the reopened state only`() {
+    val marked = "{\"lva\":1}"
+    val generation = arm(marked)
+    assertThat(HttpsLoginAttempt.renew(callback, marked, "")).isFalse()
+    assertThat(HttpsLoginAttempt.renew(callback, marked, state)).isTrue()
+    assertThat(HttpsLoginAttempt.read(generation)?.state).isEqualTo(state)
+    val markedResult = callback + "?state=" + URLEncoder.encode(marked, "UTF-8") +
+        "&access_token=synthetic"
+    assertThat(HttpsLoginAttempt.receive(Intent.ACTION_VIEW, markedResult, "123")).isNull()
+    assertThat(HttpsLoginAttempt.receive(Intent.ACTION_VIEW, result(), "123")).isNotNull()
+  }
+
+  @Test
   fun `native activity result and HTTPS delivery have a single winner`() {
     val generation = arm()
     assertThat(HttpsLoginAttempt.startNativeResult(generation)).isTrue()

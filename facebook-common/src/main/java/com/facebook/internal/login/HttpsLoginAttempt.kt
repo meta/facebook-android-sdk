@@ -68,6 +68,21 @@ internal object HttpsLoginAttempt {
     return record.takeIf { it.generation == generation }
   }
 
+  /**
+   * LVA reopens the same request (Continue, or the default-browser fallback with the LVA marker
+   * removed from its state), so a still-waiting launch gets a fresh window and the reopened state.
+   */
+  @Synchronized
+  fun renew(callback: String, state: String, newState: String = state): Boolean {
+    val record = pending?.let { read(it.generation) } ?: return false
+    if (record.phase != Phase.WAITING || record.callback != callback || record.state != state ||
+        newState.isEmpty() || newState.length > 4096) {
+      return false
+    }
+    pending = record.copy(state = newState, deadline = elapsedTime() + TIMEOUT_MS)
+    return true
+  }
+
   /** Exact endpoint and strict, unique decoded parameters are checked BEFORE navigation. */
   @Synchronized
   fun receive(action: String?, raw: String?, appId: String): Delivery? {
