@@ -27,6 +27,7 @@ import androidx.fragment.app.FragmentActivity
 import com.facebook.AccessToken
 import com.facebook.AccessTokenSource
 import com.facebook.AuthenticationToken
+import com.facebook.CallbackManager
 import com.facebook.FacebookActivity
 import com.facebook.FacebookCallback
 import com.facebook.FacebookException
@@ -48,9 +49,12 @@ import org.mockito.Mock
 import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
 import org.mockito.kotlin.argumentCaptor
+import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.eq
+import org.mockito.kotlin.isNull
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
+import org.mockito.kotlin.spy
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 import org.powermock.api.mockito.PowerMockito
@@ -868,6 +872,49 @@ class LoginManagerTest : FacebookPowerMockTestCase() {
         checkNotNull(request)
         assertThat(request.authId).isNotEmpty
         assertThat(request.authId).isNotEqualTo("test-auth-id-12345")
+    }
+
+    @Test
+    fun `the login contract processes a result once, through a registered login callback`() {
+        val loginManager = spy(LoginManager())
+        doReturn(true).whenever(loginManager).onActivityResult(any(), anyOrNull(), anyOrNull())
+        val callbackManager = CallbackManagerImpl()
+        loginManager.registerCallback(callbackManager, mockCallback)
+        val intent = Intent()
+
+        loginManager.createLogInActivityResultContract(callbackManager)
+            .parseResult(Activity.RESULT_OK, intent)
+
+        verify(loginManager).onActivityResult(eq(Activity.RESULT_OK), eq(intent), eq(mockCallback))
+        verify(loginManager, never()).onActivityResult(any(), anyOrNull(), isNull())
+    }
+
+    @Test
+    fun `the login contract processes a result, then forwards it to a custom callback manager`() {
+        val loginManager = spy(LoginManager())
+        doReturn(true).whenever(loginManager).onActivityResult(any(), anyOrNull(), anyOrNull())
+        val customCallbackManager = mock<CallbackManager>()
+        whenever(customCallbackManager.onActivityResult(any(), any(), anyOrNull())).thenReturn(true)
+        val intent = Intent()
+
+        loginManager.createLogInActivityResultContract(customCallbackManager)
+            .parseResult(Activity.RESULT_OK, intent)
+
+        verify(loginManager).onActivityResult(eq(Activity.RESULT_OK), eq(intent), isNull())
+        verify(customCallbackManager).onActivityResult(
+            CallbackManagerImpl.RequestCodeOffset.Login.toRequestCode(), Activity.RESULT_OK, intent
+        )
+    }
+
+    @Test
+    fun `the login contract without a callback manager processes the result once`() {
+        val loginManager = spy(LoginManager())
+        doReturn(true).whenever(loginManager).onActivityResult(any(), anyOrNull(), anyOrNull())
+        val intent = Intent()
+
+        loginManager.createLogInActivityResultContract(null).parseResult(Activity.RESULT_OK, intent)
+
+        verify(loginManager).onActivityResult(eq(Activity.RESULT_OK), eq(intent), isNull())
     }
 
     companion object {

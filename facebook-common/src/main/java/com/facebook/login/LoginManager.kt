@@ -898,13 +898,20 @@ open class LoginManager() {
         resultCode: Int,
         intent: Intent?
     ): CallbackManager.ActivityResultParameters {
-      this@LoginManager.onActivityResult(resultCode, intent)
       val requestCode = CallbackManagerImpl.RequestCodeOffset.Login.toRequestCode()
-      callbackManager?.onActivityResult(
-          requestCode,
-          resultCode,
-          intent,
-      )
+      val callbackManager = callbackManager
+      if (callbackManager is CallbackManagerImpl) {
+        // The SDK's manager hands the result to a registered login callback, or the static one,
+        // which processes it, token included. Process it here only when none did, so each result
+        // is processed and logged once.
+        if (!callbackManager.onActivityResult(requestCode, resultCode, intent)) {
+          this@LoginManager.onActivityResult(resultCode, intent)
+        }
+      } else {
+        // A custom manager may not forward to the SDK, so the result is processed first, as before.
+        this@LoginManager.onActivityResult(resultCode, intent)
+        callbackManager?.onActivityResult(requestCode, resultCode, intent)
+      }
       return CallbackManager.ActivityResultParameters(requestCode, resultCode, intent)
     }
   }
