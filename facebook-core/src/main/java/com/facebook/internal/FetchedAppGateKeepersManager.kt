@@ -9,6 +9,7 @@
 package com.facebook.internal
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -96,25 +97,9 @@ object FetchedAppGateKeepersManager {
             return
         }
 
-        // Hydrate from disk only before this app has an in-memory value. A refresh publishes
-        // parsed JSON before its disk write/timestamp, so rehydrating on every expired read
-        // could overwrite that fresh response with the previous persisted value.
         val gateKeepersSharedPrefs =
             context.getSharedPreferences(APP_GATEKEEPERS_PREFS_STORE, Context.MODE_PRIVATE)
-        if (getGateKeepersForAppId(applicationId) == null) {
-            val gateKeepersJSONString = gateKeepersSharedPrefs.getString(gateKeepersKey, null)
-            if (!gateKeepersJSONString.isNullOrEmpty()) {
-                var gateKeepersJSON: JSONObject? = null
-                try {
-                    gateKeepersJSON = JSONObject(gateKeepersJSONString)
-                } catch (je: JSONException) {
-                    Utility.logd(Utility.LOG_TAG, je)
-                }
-                if (gateKeepersJSON != null) {
-                    parseAppGateKeepersFromJSON(applicationId, gateKeepersJSON)
-                }
-            }
-        }
+        loadPersistedGateKeepersIfAbsent(applicationId, gateKeepersSharedPrefs)
         val executor: Executor? = FacebookSdk.getExecutor()
         if (executor == null) {
             return
@@ -161,15 +146,43 @@ object FetchedAppGateKeepersManager {
             }
         }
         val response = getAppGateKeepersQueryResponse()
-        // As in the async load, a failed fetch ({}) must not replace the persisted gatekeepers.
-        if (response.length() != 0) {
-            val context = FacebookSdk.getApplicationContext()
+        val gateKeepersSharedPrefs =
+            FacebookSdk.getApplicationContext()
+                .getSharedPreferences(APP_GATEKEEPERS_PREFS_STORE, Context.MODE_PRIVATE)
+        // As in the async load, a failed fetch ({}) must not replace the persisted gatekeepers. On
+        // a cold start it loads them, or the async load would later skip them for an empty map.
+        if (response.length() == 0) {
+            loadPersistedGateKeepersIfAbsent(applicationId, gateKeepersSharedPrefs)
+        } else {
             val gateKeepersKey = String.format(APP_GATEKEEPERS_PREFS_KEY_FORMAT, applicationId)
-            val gateKeepersSharedPrefs =
-                context.getSharedPreferences(APP_GATEKEEPERS_PREFS_STORE, Context.MODE_PRIVATE)
             gateKeepersSharedPrefs.edit().putString(gateKeepersKey, response.toString()).apply()
         }
         return parseAppGateKeepersFromJSON(applicationId, response)
+    }
+
+    // Hydrate from disk only before this app has an in-memory value. A refresh publishes
+    // parsed JSON before its disk write/timestamp, so rehydrating on every expired read
+    // could overwrite that fresh response with the previous persisted value.
+    private fun loadPersistedGateKeepersIfAbsent(
+        applicationId: String,
+        gateKeepersSharedPrefs: SharedPreferences
+    ) {
+        // Hold the parser's monitor so a refresh can't publish between the check and the merge.
+        synchronized(FetchedAppGateKeepersManager::class.java) {
+            if (getGateKeepersForAppId(applicationId) != null) {
+                return
+            }
+            val gateKeepersKey = String.format(APP_GATEKEEPERS_PREFS_KEY_FORMAT, applicationId)
+            val gateKeepersJSONString = gateKeepersSharedPrefs.getString(gateKeepersKey, null)
+            if (gateKeepersJSONString.isNullOrEmpty()) {
+                return
+            }
+            try {
+                parseAppGateKeepersFromJSON(applicationId, JSONObject(gateKeepersJSONString))
+            } catch (je: JSONException) {
+                Utility.logd(Utility.LOG_TAG, je)
+            }
+        }
     }
 
     /**

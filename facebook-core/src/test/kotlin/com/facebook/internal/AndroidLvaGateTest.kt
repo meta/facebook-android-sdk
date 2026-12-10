@@ -9,6 +9,7 @@
 package com.facebook.internal
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Bundle
 import androidx.test.core.app.ApplicationProvider
 import com.facebook.FacebookPowerMockTestCase
@@ -393,6 +394,60 @@ class AndroidLvaGateTest : FacebookPowerMockTestCase() {
     FetchedAppGateKeepersManager.queryAppGateKeepers(APP_ID, true)
 
     assertThat(persistedGateKeepers()).isEqualTo(enabledResponse.toString())
+  }
+
+  @Test
+  fun `a failed query on a cold start loads the persisted gatekeepers`() {
+    whenever(mockResponse.jsonObject).thenReturn(response("cached" to true))
+    FetchedAppGateKeepersManager.queryAppGateKeepers(APP_ID, true)
+    // Cold start while offline: nothing in memory, and the fetch fails without a body.
+    Whitebox.setInternalState(
+        FetchedAppGateKeepersManager::class.java,
+        "fetchedAppGateKeepers",
+        ConcurrentHashMap<String, JSONObject>())
+    whenever(mockResponse.jsonObject).thenReturn(null)
+    whenever(mockResponse.error).thenReturn(mock<FacebookRequestError>())
+
+    val result = FetchedAppGateKeepersManager.queryAppGateKeepers(APP_ID, true)
+
+    assertThat(result.optBoolean("cached")).isTrue
+    assertThat(FetchedAppGateKeepersManager.queryAppGateKeepers(APP_ID, false).optBoolean("cached"))
+        .isTrue
+  }
+
+  @Test
+  fun `a refresh that publishes while a failed query loads the disk copy keeps its values`() {
+    // The disk read sits between the failed query's absence check and its merge. A refresh on
+    // another thread publishes there: without the parser's lock it finishes before the merge and
+    // the older disk copy overwrites it; with the lock it waits and merges last.
+    lateinit var refresh: Thread
+    val persistedPrefs = mock<SharedPreferences>()
+    whenever(persistedPrefs.getString(any(), anyOrNull())).thenAnswer {
+      refresh = Thread {
+        FetchedAppGateKeepersManager.parseAppGateKeepersFromJSON(APP_ID, response("flag" to true))
+      }
+      refresh.start()
+      while (refresh.state != Thread.State.BLOCKED && refresh.state != Thread.State.TERMINATED) {
+        Thread.yield()
+      }
+      response("flag" to false).toString()
+    }
+    val realContext = ApplicationProvider.getApplicationContext<Context>()
+    val context = mock<Context>()
+    whenever(context.getSharedPreferences(any(), any())).thenAnswer {
+      val name = it.getArgument<String>(0)
+      if (name == FetchedAppGateKeepersManager.APP_GATEKEEPERS_PREFS_STORE) persistedPrefs
+      else realContext.getSharedPreferences(name, it.getArgument(1))
+    }
+    whenever(FacebookSdk.getApplicationContext()).thenReturn(context)
+    whenever(mockResponse.jsonObject).thenReturn(null)
+    whenever(mockResponse.error).thenReturn(mock<FacebookRequestError>())
+
+    FetchedAppGateKeepersManager.queryAppGateKeepers(APP_ID, true)
+    refresh.join()
+
+    assertThat(FetchedAppGateKeepersManager.queryAppGateKeepers(APP_ID, false).optBoolean("flag"))
+        .isTrue
   }
 
   @Test
