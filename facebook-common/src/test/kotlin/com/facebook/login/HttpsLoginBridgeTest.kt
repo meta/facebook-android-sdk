@@ -10,6 +10,7 @@ package com.facebook.login
 
 import android.app.Activity
 import android.app.Application
+import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -22,6 +23,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Parcel
 import android.util.Base64
+import android.view.View
+import androidx.browser.customtabs.CustomTabsIntent
 import androidx.fragment.app.Fragment
 import androidx.test.core.app.ApplicationProvider
 import com.facebook.AccessToken
@@ -40,6 +43,7 @@ import com.facebook.FacebookTestCase
 import com.facebook.GraphRequest
 import com.facebook.GraphResponse
 import com.facebook.common.R
+import com.facebook.internal.AndroidLvaGate
 import com.facebook.internal.security.OidcSecurityUtil
 import com.facebook.internal.login.HttpsLoginAttempt
 import com.facebook.internal.login.HttpsLoginLinkHandling
@@ -198,6 +202,20 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
     }
   }
 
+  /** Simulate Chrome unavailable at launch without replacing the SDK's fallback logic. */
+  @Implements(value = CustomTabsIntent::class, isInAndroidSdk = false)
+  class UnavailablePinnedChrome {
+    @RealObject lateinit var browserIntent: CustomTabsIntent
+
+    @Implementation
+    fun launchUrl(context: Context, url: Uri) {
+      if (browserIntent.intent.`package` == AndroidLvaEligibility.CHROME_PACKAGE) {
+        throw ActivityNotFoundException("Pinned Chrome unavailable in test")
+      }
+      context.startActivity(Intent(browserIntent.intent).setData(url))
+    }
+  }
+
   private val callback = "https://example.com/login/callback"
   private val oldFields = mutableMapOf<String, Any?>()
   private var oldInitialized = false
@@ -343,14 +361,21 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
     acceptReservedDelivery(reserveDelivery(fields))
   }
 
-  private fun reserveDelivery(fields: String): Intent {
-    val incoming = Intent(Intent.ACTION_VIEW, Uri.parse(raw(fields)))
+  private fun reserveDelivery(fields: String): Intent = reserveHttpsUrl(raw(fields))
+
+  private fun reserveHttpsUrl(url: String): Intent {
+    val incoming = Intent(Intent.ACTION_VIEW, Uri.parse(url))
     val receiver = Robolectric.buildActivity(HttpsLoginRedirectActivity::class.java, incoming).create()
-    val forward = shadowOf(receiver.get()).nextStartedActivity
-    assertThat(forward.component).isEqualTo(host.componentName)
-    assertThat(incoming.data).isNull()
-    receiver.destroy()
-    return forward
+    try {
+      val forward = shadowOf(receiver.get()).nextStartedActivity
+      assertThat(forward?.component)
+          .describedAs("The HTTPS receiver must forward the result to the active login host")
+          .isEqualTo(host.componentName)
+      assertThat(incoming.data).isNull()
+      return checkNotNull(forward)
+    } finally {
+      receiver.destroy()
+    }
   }
 
   private fun acceptReservedDelivery(forward: Intent) {
@@ -1181,6 +1206,205 @@ class HttpsLoginBridgeTest : FacebookTestCase() {
     assertThat(org.json.JSONObject(state()).has(LoginLogger.EVENT_PARAM_CHALLENGE)).isFalse()
     shadowOf(host).receiveResult(launch, Activity.RESULT_CANCELED, null)
     assertThat(host.isFinishing).isTrue()
+  }
+
+  private fun armHttpsLva() {
+    resolve(
+        Intent(Intent.ACTION_VIEW, Uri.parse(AndroidLvaEligibility.HAND_OFF_URL))
+            .setPackage(AndroidLvaEligibility.INSTAGRAM_PACKAGE),
+        "com.instagram.android.SyntheticLvaActivity",
+        AndroidLvaEligibility.INSTAGRAM_PACKAGE)
+    AndroidLvaGate.onGateKeepersFetched(
+        AuthenticationTokenTestUtil.APP_ID,
+        JSONObject("""{"data":[{"gatekeepers":[{"key":"${AndroidLvaGate.GATE_KEY}","value":true}]}]}"""),
+        hasError = false)
+    try {
+      arm()
+    } finally {
+      // Leave subsequent non-LVA probes on their original gate setting.
+      AndroidLvaGate.onGateKeepersFetched(
+          AuthenticationTokenTestUtil.APP_ID,
+          JSONObject("""{"data":[{"gatekeepers":[]}]}"""),
+          hasError = false)
+      AndroidLvaGate.clearInMemoryForTesting()
+    }
+    assertThat(launch.getStringExtra(CustomTabMainActivity.EXTRA_ANDROID_LVA_STATE)).isEqualTo(state())
+    assertThat(request.androidLvaClientArm).isEqualTo(AndroidLvaClientArm.TREATMENT)
+    // Robolectric also queues the host's wrapper launch as a plain started activity.
+    while (shadowOf(host).nextStartedActivity != null) { }
+  }
+
+  private fun openHttpsLvaPendingScreen(): ActivityController<CustomTabMainActivity> {
+    armHttpsLva()
+    // Start the parent's real timeout before simulating the child going to Chrome and returning.
+    controllers.last().resume().pause().stop()
+    val tab = Robolectric.buildActivity(CustomTabMainActivity::class.java, launch)
+        .create().start().resume().visible()
+    assertThat(shadowOf(tab.get()).nextStartedActivity).isNotNull
+    tab.pause().resume()
+    shadowOf(Looper.getMainLooper())
+        .idleFor(CustomTabMainActivity.ANDROID_LVA_ACTIONS_DELAY_MS, TimeUnit.MILLISECONDS)
+    assertThat(AndroidLvaAttemptRecord.read()?.phase).isEqualTo(AndroidLvaAttemptRecord.Phase.PENDING)
+    return tab
+  }
+
+  private fun clickLvaAction(tab: ActivityController<CustomTabMainActivity>, buttonId: Int) {
+    val button = checkNotNull(tab.get().findViewById<View>(buttonId))
+    assertThat(button.isShown).isTrue()
+    assertThat(button.performClick()).isTrue()
+  }
+
+  private fun forwardLvaTabResult(tab: ActivityController<CustomTabMainActivity>) {
+    assertThat(tab.get().isFinishing).isTrue()
+    val result = shadowOf(tab.get())
+    assertThat(result.resultCode).isEqualTo(Activity.RESULT_CANCELED)
+    fragment.onActivityResult(
+        CustomTabLoginMethodHandler.CUSTOM_TAB_REQUEST_CODE, result.resultCode, result.resultIntent)
+  }
+
+  @Test
+  fun `LVA Continue keeps the parent login alive past its original HTTPS deadline`() {
+    val tab = openHttpsLvaPendingScreen()
+    try {
+      val results = trackCompletions()
+      val originalDeadline = checkNotNull(HttpsLoginAttempt.read(generation)).deadline
+      clickLvaAction(tab, R.id.com_facebook_android_lva_pending_continue)
+      val retry = checkNotNull(shadowOf(tab.get()).nextStartedActivity?.data)
+      assertThat(retry.getQueryParameter("sso")).isEqualTo("chrome_custom_tab_pkg")
+      assertThat(retry.getQueryParameter("redirect_uri")).isEqualTo(callback)
+      assertThat(retry.getQueryParameter("state")).isEqualTo(state())
+      assertThat(checkNotNull(HttpsLoginAttempt.read(generation)).deadline).isGreaterThan(originalDeadline)
+      val advance = originalDeadline - android.os.SystemClock.elapsedRealtime() + 1
+      assertThat(advance).isPositive()
+      shadowOf(Looper.getMainLooper()).idleFor(advance, TimeUnit.MILLISECONDS)
+
+      assertThat(results).describedAs("The original fragment timeout must not cancel a renewed attempt")
+          .isEmpty()
+      deliver()
+      assertThat(results.map { it.code }).containsExactly(LoginClient.Result.Code.SUCCESS)
+      assertThat(appEvents()).containsExactly("success")
+    } finally {
+      tab.destroy()
+    }
+  }
+
+  @Test
+  fun `LVA Continue without a browser result cancels once at the renewed HTTPS deadline`() {
+    val tab = openHttpsLvaPendingScreen()
+    try {
+      val results = trackCompletions()
+      val originalDeadline = checkNotNull(HttpsLoginAttempt.read(generation)).deadline
+      clickLvaAction(tab, R.id.com_facebook_android_lva_pending_continue)
+      assertThat(shadowOf(tab.get()).nextStartedActivity).isNotNull
+      val renewedDeadline = checkNotNull(HttpsLoginAttempt.read(generation)).deadline
+      assertThat(renewedDeadline).isGreaterThan(originalDeadline)
+
+      val mainLooper = shadowOf(Looper.getMainLooper())
+      // Cross the original deadline without delivering a browser result or resuming the host.
+      val untilJustBeforeExpiry = renewedDeadline - android.os.SystemClock.elapsedRealtime() - 1
+      assertThat(untilJustBeforeExpiry).isPositive()
+      mainLooper.idleFor(untilJustBeforeExpiry, TimeUnit.MILLISECONDS)
+      assertThat(results).describedAs("The login must stay pending until the renewed deadline")
+          .isEmpty()
+
+      mainLooper.idleFor(2, TimeUnit.MILLISECONDS)
+      assertThat(results.map { it.code }).containsExactly(LoginClient.Result.Code.CANCEL)
+      assertThat(appEvents()).containsExactly("cancel")
+
+      mainLooper.idleFor(1, TimeUnit.SECONDS)
+      assertThat(results).hasSize(1)
+    } finally {
+      tab.destroy()
+    }
+  }
+
+  @Test
+  @Config(shadows = [UnavailablePinnedChrome::class])
+  fun `default browser fallback can complete the same HTTPS login`() {
+    armHttpsLva()
+    val results = trackCompletions()
+    assertThat(launch.getStringExtra(CustomTabMainActivity.EXTRA_CHROME_PACKAGE))
+        .isEqualTo(AndroidLvaEligibility.CHROME_PACKAGE)
+    val tab = Robolectric.buildActivity(CustomTabMainActivity::class.java, launch).create()
+    try {
+      val retry = checkNotNull(shadowOf(tab.get()).nextStartedActivity)
+      assertThat(retry.`package`).isNull()
+      val retryUrl = checkNotNull(retry.data)
+      assertThat(retryUrl.getQueryParameter("sso")).isEqualTo("chrome_custom_tab")
+      assertThat(retryUrl.getQueryParameter("redirect_uri")).isEqualTo(callback)
+      assertThat(AndroidLvaAttemptRecord.read()).isNull()
+
+      // Echo the state the SDK actually sent in the fallback, not the original launch's state.
+      val fallbackState = checkNotNull(retryUrl.getQueryParameter("state"))
+      val returned = Uri.parse(callback).buildUpon()
+          .appendQueryParameter("state", fallbackState)
+          .appendQueryParameter("access_token", "synthetic")
+          .appendQueryParameter("signed_request", "x.eyJ1c2VyX2lkIjoiMTIzNCJ9")
+          .build()
+      acceptReservedDelivery(reserveHttpsUrl(returned.toString()))
+      assertThat(results.map { it.code }).containsExactly(LoginClient.Result.Code.SUCCESS)
+      assertThat(appEvents()).containsExactly("success")
+    } finally {
+      tab.destroy()
+    }
+  }
+
+  @Test
+  fun `reserved HTTPS result wins over LVA pending screen actions`() {
+    for (button in listOf(R.id.com_facebook_android_lva_pending_continue,
+        R.id.com_facebook_android_lva_pending_cancel)) {
+      AccessToken.setCurrentAccessToken(null)
+      val tab = openHttpsLvaPendingScreen()
+      try {
+        val results = trackCompletions()
+        val forward = reserveDelivery("access_token=synthetic&signed_request=x.eyJ1c2VyX2lkIjoiMTIzNCJ9")
+        clickLvaAction(tab, button)
+        assertThat(shadowOf(tab.get()).nextStartedActivity).isNull()
+        forwardLvaTabResult(tab)
+        assertThat(results).isEmpty()
+        acceptReservedDelivery(forward)
+        assertThat(results.map { it.code }).containsExactly(LoginClient.Result.Code.SUCCESS)
+        assertThat(appEvents()).containsExactly("success")
+      } finally {
+        tab.destroy()
+      }
+    }
+  }
+
+  @Test
+  fun `LVA Cancel rejects a later HTTPS result and completes once`() {
+    val tab = openHttpsLvaPendingScreen()
+    try {
+      val results = trackCompletions()
+      val lateUrl = raw()
+      clickLvaAction(tab, R.id.com_facebook_android_lva_pending_cancel)
+      forwardLvaTabResult(tab)
+      rejectHttps(lateUrl)
+      assertThat(results.map { it.code }).containsExactly(LoginClient.Result.Code.CANCEL)
+      assertThat(appEvents()).containsExactly("cancel")
+    } finally {
+      tab.destroy()
+    }
+  }
+
+  @Test
+  fun `persisted LVA state cannot recover lost process local HTTPS authorization`() {
+    val tab = openHttpsLvaPendingScreen()
+    try {
+      val results = trackCompletions()
+      val lateUrl = raw()
+      HttpsLoginAttempt.resetForTests() // Model the in-memory loss without clearing LVA preferences.
+      assertThat(AndroidLvaAttemptRecord.read()?.state).isEqualTo(state())
+      rejectHttps(lateUrl)
+      assertThat(results).isEmpty()
+      clickLvaAction(tab, R.id.com_facebook_android_lva_pending_continue)
+      assertThat(shadowOf(tab.get()).nextStartedActivity).isNull()
+      forwardLvaTabResult(tab)
+      assertThat(results.map { it.code }).containsExactly(LoginClient.Result.Code.CANCEL)
+      assertThat(appEvents()).containsExactly("cancel")
+    } finally {
+      tab.destroy()
+    }
   }
 
   @Test
