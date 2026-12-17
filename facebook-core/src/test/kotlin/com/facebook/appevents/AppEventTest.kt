@@ -15,6 +15,7 @@ import com.facebook.appevents.cloudbridge.AppEventsConversionsAPITransformer
 import com.facebook.appevents.internal.Constants
 import org.assertj.core.api.Assertions.assertThat
 import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Before
 import org.junit.Test
 import org.mockito.kotlin.whenever
@@ -123,6 +124,46 @@ class AppEventTest : FacebookPowerMockTestCase() {
     }
 
     @Test
+    fun testGameRefundUsesSdkMonetaryFieldsAfterSerialization() {
+        val cases = listOf(123 to "USD", "USD" to "GBP")
+
+        for ((newCurrency, sdkCurrency) in cases) {
+            val parameters = Bundle().apply {
+                when (newCurrency) {
+                    is Int -> putInt(AppEventsConstants.EVENT_PARAM_REFUND_CURRENCY, newCurrency)
+                    is String -> putString(AppEventsConstants.EVENT_PARAM_REFUND_CURRENCY, newCurrency)
+                }
+                putDouble(AppEventsConstants.EVENT_PARAM_REFUND_VALUE, 99.0)
+                putString(AppEventsConstants.EVENT_PARAM_CURRENCY, sdkCurrency)
+                putString(AppEventsConstants.EVENT_PARAM_TRANSACTION_ID, "canonical_tx")
+                putString("fb_transaction_id", "documented_tx")
+            }
+            val event = AppEvent(
+                contextName = "test-context",
+                eventName = AppEventsConstants.EVENT_NAME_REFUND,
+                valueToSum = 21.97,
+                parameters = parameters,
+                isImplicitlyLogged = false,
+                isInBackground = false,
+                currentSessionId = null
+            )
+            assertThat(event.getJSONObject().get(AppEventsConstants.EVENT_PARAM_REFUND_CURRENCY))
+                .isEqualTo(newCurrency.toString())
+            val transformed = checkNotNull(
+                AppEventsConversionsAPITransformer.transformEvents(
+                    JSONArray().put(event.getJSONObject()).toString()
+                )
+            )
+            val customData = JSONArray(transformed).getJSONObject(0).getJSONObject("custom_data")
+
+            assertThat(customData.getDouble("value")).isEqualTo(21.97)
+            assertThat(customData.getString("currency")).isEqualTo(sdkCurrency)
+            assertThat(customData.has("transaction_id")).isFalse()
+            assertThat(customData.has("fb_transaction_id")).isFalse()
+        }
+    }
+
+    @Test
     fun testManualGameEventKeepsLegacyParameterWireTypes() {
         val parameters = Bundle().apply {
             putString(AppEventsConstants.EVENT_PARAM_LEVEL, "chapter_03")
@@ -187,6 +228,82 @@ class AppEventTest : FacebookPowerMockTestCase() {
             assertThat((0 until contentIds.length()).map { contentIds.getString(it) })
                 .isEqualTo(expectedIds)
         }
+    }
+
+    @Test
+    fun testGameItemObjectsUseContentsThroughGatewaySerialization() {
+        val parameters = Bundle().apply {
+            putString(AppEventsConstants.EVENT_PARAM_CONTENT_ID,
+                "[{\"id\":\"skin_104\",\"quantity\":2,\"item_price\":4.99}]")
+        }
+        val customData = gatewayCustomData(AppEventsConstants.EVENT_NAME_CONTENT_UNLOCK, parameters)
+        val item = customData.getJSONArray("contents").getJSONObject(0)
+
+        assertThat(customData.has("content_ids")).isFalse()
+        assertThat(item.getString("id")).isEqualTo("skin_104")
+        assertThat(item.getInt("quantity")).isEqualTo(2)
+        assertThat(item.getDouble("item_price")).isEqualTo(4.99)
+    }
+
+    @Test
+    fun testExplicitGameContentsWinThroughGatewaySerialization() {
+        for (contentId in listOf("[{\"id\":\"fallback_item\"}]", "skin_104")) {
+            val parameters = Bundle().apply {
+                putString(AppEventsConstants.EVENT_PARAM_CONTENT,
+                    "[{\"id\":\"explicit_item\",\"quantity\":3}]")
+                putString(AppEventsConstants.EVENT_PARAM_CONTENT_ID, contentId)
+            }
+            val customData = gatewayCustomData(AppEventsConstants.EVENT_NAME_CONTENT_UNLOCK, parameters)
+            val contents = customData.getJSONArray("contents")
+
+            assertThat(contents.length()).isEqualTo(1)
+            assertThat(contents.getJSONObject(0).getString("id")).isEqualTo("explicit_item")
+            assertThat(contents.getJSONObject(0).getInt("quantity")).isEqualTo(3)
+            if (contentId == "skin_104") {
+                assertThat(customData.getJSONArray("content_ids").getString(0)).isEqualTo("skin_104")
+            } else {
+                assertThat(customData.has("content_ids")).isFalse()
+            }
+        }
+    }
+
+    @Test
+    fun testMalformedGameContentsKeepValidContentIds() {
+        val parameters = Bundle().apply {
+            putString(AppEventsConstants.EVENT_PARAM_CONTENT, "not-an-item-array")
+            putString(AppEventsConstants.EVENT_PARAM_CONTENT_ID, "skin_104")
+        }
+        val customData = gatewayCustomData(AppEventsConstants.EVENT_NAME_CONTENT_UNLOCK, parameters)
+
+        assertThat(customData.getJSONArray("content_ids").getString(0)).isEqualTo("skin_104")
+        assertThat(customData.has("contents")).isFalse()
+    }
+
+    @Test
+    fun testNonGameItemObjectsKeepExistingContentIdsMapping() {
+        val parameters = Bundle().apply {
+            putString(AppEventsConstants.EVENT_PARAM_CONTENT_ID, "[{\"id\":\"skin_104\"}]")
+        }
+        val customData = gatewayCustomData(AppEventsConstants.EVENT_NAME_PURCHASED, parameters)
+
+        assertThat(customData.getJSONArray("content_ids").getJSONObject(0).getString("id"))
+            .isEqualTo("skin_104")
+        assertThat(customData.has("contents")).isFalse()
+    }
+
+    private fun gatewayCustomData(eventName: String, parameters: Bundle): JSONObject {
+        val event = AppEvent(
+            contextName = "test-context",
+            eventName = eventName,
+            valueToSum = null,
+            parameters = parameters,
+            isImplicitlyLogged = false,
+            isInBackground = false,
+            currentSessionId = null
+        )
+        val transformed = checkNotNull(AppEventsConversionsAPITransformer.transformEvents(
+            JSONArray().put(event.getJSONObject()).toString()))
+        return JSONArray(transformed).getJSONObject(0).getJSONObject("custom_data")
     }
 
     @Test

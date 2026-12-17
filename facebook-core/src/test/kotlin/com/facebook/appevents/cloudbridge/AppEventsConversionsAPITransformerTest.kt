@@ -129,6 +129,47 @@ class AppEventsConversionsAPITransformerTest {
   }
 
   @Test
+  fun testTransformEventsPreservesAcceptedGameParametersOnly() {
+    val events =
+        """[{"_eventName":"fb_mobile_social_action","_logTime":12345,"action_type":"reaction","score":null,"entity_id":"candidate-only"}]"""
+
+    val transformedEvents =
+        assertNotNull(AppEventsConversionsAPITransformer.transformEvents(events))
+    val customData =
+        transformedEvents[0][ConversionsAPISection.CUSTOM_DATA.rawValue] as Map<*, *>
+
+    assertThat(customData["action_type"]).isEqualTo("reaction")
+    assertThat(customData.containsKey("score")).isFalse()
+    assertThat(customData.containsKey("entity_id")).isFalse()
+  }
+
+  @Test
+  fun testTransformEventsDoesNotPreserveGameParametersForOtherEvents() {
+    val events =
+        """[{"_eventName":"Contact","_logTime":12345,"action_type":"reaction","fb_content_type":"product"}]"""
+
+    val transformedEvents =
+        assertNotNull(AppEventsConversionsAPITransformer.transformEvents(events))
+    val customData =
+        transformedEvents[0][ConversionsAPISection.CUSTOM_DATA.rawValue] as Map<*, *>
+
+    assertThat(customData.containsKey("action_type")).isFalse()
+    assertThat(customData[ConversionsAPICustomEventField.CONTENT_TYPE.rawValue])
+        .isEqualTo("product")
+  }
+
+  @Test
+  fun testNonGameEventKeepsExistingMonetaryMapping() {
+    val events =
+        """[{"_eventName":"Contact","_logTime":12345,"value":99.0,"currency":"USD","_valueToSum":21.97,"fb_currency":"GBP"}]"""
+    val transformed = assertNotNull(AppEventsConversionsAPITransformer.transformEvents(events))
+    val customData = transformed.single()["custom_data"] as Map<*, *>
+
+    assertThat(customData["value"]).isEqualTo(21.97)
+    assertThat(customData["currency"]).isEqualTo("GBP")
+  }
+
+  @Test
   fun testTransformMultipleEvents() {
 
     var transformedEvents = AppEventsConversionsAPITransformer.transformEvents(customEventsAppData)

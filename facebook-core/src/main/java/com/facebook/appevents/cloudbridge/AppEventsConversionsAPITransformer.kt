@@ -173,6 +173,13 @@ object AppEventsConversionsAPITransformer {
 
   const val TAG = "AppEventsConversionsAPITransformer"
 
+  private val gameCustomDataFields =
+      AppEventsConstants.GAME_STANDARD_EVENT_PARAMETER_NAMES -
+          setOf(
+              AppEventsConstants.EVENT_PARAM_REFUND_VALUE,
+              AppEventsConstants.EVENT_PARAM_REFUND_CURRENCY,
+              AppEventsConstants.EVENT_PARAM_TRANSACTION_ID)
+
   data class SectionFieldMapping(
       var section: ConversionsAPISection,
       var field: ConversionsAPIUserAndAppDataField?
@@ -458,14 +465,25 @@ object AppEventsConversionsAPITransformer {
     events.forEach { eventMapObject ->
       val customData = mutableMapOf<String, Any>()
       val transformedEvent = mutableMapOf<String, Any>()
+      val eventName = eventMapObject[CustomEventField.EVENT_NAME.rawValue] as? String
+      val isGameStandardEvent = eventName in AppEventsConstants.GAME_STANDARD_EVENT_NAMES
 
       // foe each keyVal pair in the event, convert it
       eventMapObject.keys.forEach inner@{ key ->
         val keyEnum = CustomEventField(key)
-        val mapping = customEventTransformations[keyEnum]
-
-        if (keyEnum == null || mapping == null) {
+        if (keyEnum == null) {
+          if (isGameStandardEvent && key in gameCustomDataFields) {
+            val value = eventMapObject[key]
+            if (value != null && value !== JSONObject.NULL && !customData.containsKey(key)) {
+              customData[key] = value
+            }
+          }
           return@inner // continue
+        }
+        val mapping = customEventTransformations[keyEnum] ?: return@inner
+        if (isGameStandardEvent &&
+            (keyEnum == CustomEventField.CONTENT_IDS || keyEnum == CustomEventField.CONTENTS)) {
+          return@inner
         }
 
         val section = mapping.section
@@ -498,6 +516,9 @@ object AppEventsConversionsAPITransformer {
         }
       }
 
+      if (isGameStandardEvent) {
+        transformGameContent(eventMapObject, customData)
+      }
       if (customData.isNotEmpty()) {
         transformedEvent[ConversionsAPISection.CUSTOM_DATA.rawValue] = customData
       }
@@ -506,6 +527,48 @@ object AppEventsConversionsAPITransformer {
     }
 
     return transformedEvents
+  }
+
+  private fun transformGameContent(
+      event: Map<String, Any>,
+      customData: MutableMap<String, Any>
+  ) {
+    val contentId = event[CustomEventField.CONTENT_IDS.rawValue]
+    if (contentId != null && contentId !== JSONObject.NULL) {
+      val items = gameContentArray(contentId) ?: listOf(contentId)
+      val isItemList = items.isNotEmpty() && items.all { it is Map<*, *> }
+      val field =
+          if (isItemList) ConversionsAPICustomEventField.CONTENTS
+          else ConversionsAPICustomEventField.CONTENT_IDS
+      customData[field.rawValue] = items
+    }
+    // Explicit fb_content takes precedence over item objects supplied through fb_content_id.
+    val content = event[CustomEventField.CONTENTS.rawValue]
+    if (content != null && content !== JSONObject.NULL) {
+      gameContentArray(content)?.let {
+        customData[ConversionsAPICustomEventField.CONTENTS.rawValue] = it
+      }
+    }
+  }
+
+  private fun gameContentArray(value: Any): List<Any?>? {
+    val array =
+        try {
+          when (value) {
+            is String -> JSONArray(value)
+            is JSONArray -> value
+            is List<*> -> JSONArray(value)
+            else -> return null
+          }
+        } catch (e: JSONException) {
+          return null
+        }
+    return (0 until array.length()).map { index ->
+      when (val item = array.get(index)) {
+        is JSONObject -> convertJSONObjectToHashMap(item)
+        else -> item
+      }
+    }
   }
 
   // MARK: user and app data transformations

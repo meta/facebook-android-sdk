@@ -10,6 +10,7 @@ package com.facebook.appevents.integrity
 
 import android.os.Bundle
 import com.facebook.FacebookSdk
+import com.facebook.appevents.AppEventsConstants
 import com.facebook.appevents.internal.Constants
 import com.facebook.internal.FetchedAppSettingsManager
 import com.facebook.internal.instrument.crashshield.AutoHandleExceptions
@@ -21,6 +22,15 @@ object ProtectedModeManager {
     private const val PROTECTED_MODE_IS_APPLIED_KEY = "pm"
     private const val PROTECTED_MODE_IS_APPLIED_VALUE = "1"
     private const val PROTECTED_MODE_METADATA_KEY = "pm_metadata"
+
+    // Match the iOS game fallback. Canonical monetary aliases are separate from this policy.
+    private val gameStandardParameterNames =
+        AppEventsConstants.GAME_STANDARD_EVENT_PARAMETER_NAMES -
+            setOf(
+                AppEventsConstants.EVENT_PARAM_REFUND_VALUE,
+                AppEventsConstants.EVENT_PARAM_REFUND_CURRENCY,
+                AppEventsConstants.EVENT_PARAM_TRANSACTION_ID
+            )
 
     val defaultStandardParameterNames: HashSet<String> by lazy {
         hashSetOf(
@@ -162,13 +172,19 @@ object ProtectedModeManager {
             "fb_registration_method",
             /* duplicated fb_search_string */
             "fb_success",
+
             "pm",
             "_audiencePropertyIds",
             "cs_maca"
-        )
+        ).apply { addAll(gameStandardParameterNames) }
     }
 
     private var standardParams: HashSet<String>? = null;
+
+    // predicted_ltv was already a global standard parameter before the game-event additions.
+    private val gameEventScopedParameterNames =
+        gameStandardParameterNames -
+            AppEventsConstants.EVENT_PARAM_PREDICTED_LTV
 
     @JvmStatic
     fun enable() {
@@ -213,14 +229,30 @@ object ProtectedModeManager {
     fun processParametersForProtectedMode(
         parameters: Bundle?
     ) {
-        if (!enabled || parameters == null || parameters.isEmpty || standardParams == null) {
+        processParametersForProtectedMode(parameters, null)
+    }
+
+    /** Process parameters for protected mode with event-specific game parameter handling. */
+    @JvmStatic
+    fun processParametersForProtectedMode(
+        parameters: Bundle?,
+        eventName: String?
+    ) {
+        if (!enabled || parameters == null || parameters.isEmpty) {
             return
         }
+        val currentStandardParams = standardParams ?: return
+        // A nonempty server list remains authoritative for every event. Scope only the
+        // game-specific additions supplied by the built-in fallback.
+        val usingDefaultStandardParams = currentStandardParams === defaultStandardParameterNames
 
         val paramsToRemove = mutableListOf<String>()
 
+        val isGameStandardEvent = eventName in AppEventsConstants.GAME_STANDARD_EVENT_NAMES
         parameters.keySet().forEach { param ->
-            if (param !in standardParams!!) {
+            val isGameEventOnlyParameter = param in gameEventScopedParameterNames
+            if (param !in currentStandardParams ||
+                (usingDefaultStandardParams && !isGameStandardEvent && isGameEventOnlyParameter)) {
                 paramsToRemove.add(param)
             }
         }

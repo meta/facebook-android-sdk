@@ -406,7 +406,7 @@ internal constructor(activityName: String, applicationId: String?, accessToken: 
             processFilterBannedParams(modifiedParameters)
             MACARuleMatchingManager.processParameters(modifiedParameters, eventName)
             processFilterParamSchemaBlocking(modifiedParameters)
-            processParametersForProtectedMode(modifiedParameters)
+            processParametersForProtectedMode(modifiedParameters, eventName)
             VVPManager.processParametersForVVP(eventName, modifiedParameters)
             val event =
                 AppEvent(
