@@ -78,7 +78,7 @@ internal class MetadataViewObserver private constructor(activity: Activity) :
   }
 
   private fun processEditText(view: View) {
-    val text = (view as EditText).text.toString().trim().lowercase(Locale.getDefault())
+    val text = (view as EditText).text.toString().trim().lowercase(Locale.ROOT)
     if (text.isEmpty() || processedText.contains(text) || text.length > MAX_TEXT_LENGTH) {
       return
     }
