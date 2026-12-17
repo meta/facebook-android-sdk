@@ -11,8 +11,10 @@ package com.facebook.appevents
 import android.os.Bundle
 import com.facebook.FacebookPowerMockTestCase
 import com.facebook.FacebookSdk
+import com.facebook.appevents.cloudbridge.AppEventsConversionsAPITransformer
 import com.facebook.appevents.internal.Constants
 import org.assertj.core.api.Assertions.assertThat
+import org.json.JSONArray
 import org.junit.Before
 import org.junit.Test
 import org.mockito.kotlin.whenever
@@ -145,6 +147,46 @@ class AppEventTest : FacebookPowerMockTestCase() {
         assertThat(json.get(AppEventsConstants.EVENT_PARAM_SUCCESS)).isEqualTo("1")
         assertThat(json.get(AppEventsConstants.EVENT_PARAM_VALUE_TO_SUM)).isEqualTo(4.99)
         assertThat(json.has("_implicitlyLogged")).isFalse()
+    }
+
+    @Test
+    fun testGameContentIdsSurviveGatewaySerialization() {
+        val cases = listOf(
+            Triple(AppEventsConstants.EVENT_NAME_TUTORIAL_START, "first_battle", listOf("first_battle")),
+            Triple(AppEventsConstants.EVENT_NAME_CONTENT_UNLOCK, "character_mage", listOf("character_mage")),
+            Triple(AppEventsConstants.EVENT_NAME_SUBSCRIPTION_RENEW, "monthly_pass", listOf("monthly_pass")),
+            Triple(
+                AppEventsConstants.EVENT_NAME_PAYWALL_VIEW,
+                "[\"monthly_pass\",\"annual_pass\"]",
+                listOf("monthly_pass", "annual_pass")
+            )
+        )
+
+        for ((eventName, contentId, expectedIds) in cases) {
+            val parameters = Bundle().apply {
+                putString(AppEventsConstants.EVENT_PARAM_CONTENT_ID, contentId)
+            }
+            val event = AppEvent(
+                contextName = "test-context",
+                eventName = eventName,
+                valueToSum = null,
+                parameters = parameters,
+                isImplicitlyLogged = false,
+                isInBackground = false,
+                currentSessionId = null
+            )
+            val transformed = checkNotNull(
+                AppEventsConversionsAPITransformer.transformEvents(
+                    JSONArray().put(event.getJSONObject()).toString()
+                )
+            )
+            val gatewayEvent = JSONArray(transformed).getJSONObject(0)
+            val contentIds = gatewayEvent.getJSONObject("custom_data").getJSONArray("content_ids")
+
+            assertThat(gatewayEvent.getString("event_name")).isEqualTo(eventName)
+            assertThat((0 until contentIds.length()).map { contentIds.getString(it) })
+                .isEqualTo(expectedIds)
+        }
     }
 
     @Test

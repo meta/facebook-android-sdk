@@ -401,6 +401,9 @@ object AppEventsConversionsAPITransformer {
           }
           return arrayOfMaps
         } catch (e: JSONException) {
+          if (field == CustomEventField.CONTENT_IDS.rawValue) {
+            return arrayListOf(param)
+          }
           Logger.log(
               LoggingBehavior.APP_EVENTS,
               TAG,
