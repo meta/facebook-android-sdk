@@ -1,0 +1,286 @@
+[
+  {
+    "name": "conflicting usable values prefer new aliases",
+    "fields": {
+      "value": 99.0,
+      "currency": "USD",
+      "_valueToSum": 21.97,
+      "fb_currency": "GBP"
+    },
+    "expected_value": 99.0,
+    "expected_currency": "USD"
+  },
+  {
+    "name": "same usable values",
+    "fields": {
+      "value": 9.99,
+      "currency": "USD",
+      "_valueToSum": 9.99,
+      "fb_currency": "USD"
+    },
+    "expected_value": 9.99,
+    "expected_currency": "USD"
+  },
+  {
+    "name": "new aliases only",
+    "fields": {
+      "value": "9.99",
+      "currency": "USD"
+    },
+    "expected_value": 9.99,
+    "expected_currency": "USD"
+  },
+  {
+    "name": "SDK legacy aliases only",
+    "fields": {
+      "_valueToSum": 21.97,
+      "fb_currency": "GBP"
+    },
+    "expected_value": 21.97,
+    "expected_currency": "GBP"
+  },
+  {
+    "name": "historical recovery aliases only",
+    "fields": {
+      "fb_value": "12.5",
+      "_currency": "JPY"
+    },
+    "expected_value": 12.5,
+    "expected_currency": "JPY"
+  },
+  {
+    "name": "SDK legacy aliases precede recovery aliases",
+    "fields": {
+      "_valueToSum": 21.97,
+      "fb_value": 12.5,
+      "fb_currency": "GBP",
+      "_currency": "JPY"
+    },
+    "expected_value": 21.97,
+    "expected_currency": "GBP"
+  },
+  {
+    "name": "new zero precedes nonzero legacy value",
+    "fields": {
+      "value": "0",
+      "currency": "USD",
+      "_valueToSum": 21.97,
+      "fb_currency": "GBP"
+    },
+    "expected_value": 0.0,
+    "expected_currency": "USD"
+  },
+  {
+    "name": "new negative value",
+    "fields": {
+      "value": "-4.99",
+      "currency": "USD",
+      "_valueToSum": 21.97,
+      "fb_currency": "GBP"
+    },
+    "expected_value": -4.99,
+    "expected_currency": "USD"
+  },
+  {
+    "name": "legacy zero fallback",
+    "fields": {
+      "value": "invalid",
+      "currency": " ",
+      "_valueToSum": "0",
+      "fb_currency": "GBP"
+    },
+    "expected_value": 0.0,
+    "expected_currency": "GBP"
+  },
+  {
+    "name": "legacy negative fallback",
+    "fields": {
+      "value": "invalid",
+      "currency": " ",
+      "_valueToSum": -4.99,
+      "fb_currency": "GBP"
+    },
+    "expected_value": -4.99,
+    "expected_currency": "GBP"
+  },
+  {
+    "name": "blank new aliases",
+    "fields": {
+      "value": "",
+      "currency": " \t",
+      "_valueToSum": 21.97,
+      "fb_currency": "GBP"
+    },
+    "expected_value": 21.97,
+    "expected_currency": "GBP"
+  },
+  {
+    "name": "null new aliases",
+    "fields": {
+      "value": null,
+      "currency": null,
+      "_valueToSum": 21.97,
+      "fb_currency": "GBP"
+    },
+    "expected_value": 21.97,
+    "expected_currency": "GBP"
+  },
+  {
+    "name": "non scalar new aliases",
+    "fields": {
+      "value": {
+        "amount": 9.99
+      },
+      "currency": [
+        "USD"
+      ],
+      "_valueToSum": 21.97,
+      "fb_currency": "GBP"
+    },
+    "expected_value": 21.97,
+    "expected_currency": "GBP"
+  },
+  {
+    "name": "boolean and numeric currency aliases are unusable",
+    "fields": {
+      "value": true,
+      "currency": 123,
+      "_valueToSum": 21.97,
+      "fb_currency": "GBP"
+    },
+    "expected_value": 21.97,
+    "expected_currency": "GBP"
+  },
+  {
+    "name": "invalid legacy aliases",
+    "fields": {
+      "value": "9.99",
+      "currency": "USD",
+      "_valueToSum": "invalid",
+      "fb_currency": null
+    },
+    "expected_value": 9.99,
+    "expected_currency": "USD"
+  },
+  {
+    "name": "independent currency fallback",
+    "fields": {
+      "value": "9.99",
+      "currency": "",
+      "_valueToSum": 21.97,
+      "fb_currency": "GBP"
+    },
+    "expected_value": 9.99,
+    "expected_currency": "GBP"
+  },
+  {
+    "name": "independent amount fallback",
+    "fields": {
+      "value": "invalid",
+      "currency": "USD",
+      "_valueToSum": 21.97,
+      "fb_currency": "GBP"
+    },
+    "expected_value": 21.97,
+    "expected_currency": "USD"
+  },
+  {
+    "name": "Unicode blank currency and trimmed amount",
+    "fields": {
+      "value": "\u00a0-4.99\u3000",
+      "currency": "\u00a0\u3000",
+      "_valueToSum": 21.97,
+      "fb_currency": "GBP"
+    },
+    "expected_value": -4.99,
+    "expected_currency": "GBP"
+  },
+  {
+    "name": "invalid new amount NaN",
+    "fields": {
+      "value": "NaN",
+      "currency": "USD",
+      "_valueToSum": 21.97,
+      "fb_currency": "GBP"
+    },
+    "expected_value": 21.97,
+    "expected_currency": "USD"
+  },
+  {
+    "name": "invalid new amount Infinity",
+    "fields": {
+      "value": "Infinity",
+      "currency": "USD",
+      "_valueToSum": 21.97,
+      "fb_currency": "GBP"
+    },
+    "expected_value": 21.97,
+    "expected_currency": "USD"
+  },
+  {
+    "name": "invalid new amount -Infinity",
+    "fields": {
+      "value": "-Infinity",
+      "currency": "USD",
+      "_valueToSum": 21.97,
+      "fb_currency": "GBP"
+    },
+    "expected_value": 21.97,
+    "expected_currency": "USD"
+  },
+  {
+    "name": "invalid new amount 1e309",
+    "fields": {
+      "value": "1e309",
+      "currency": "USD",
+      "_valueToSum": 21.97,
+      "fb_currency": "GBP"
+    },
+    "expected_value": 21.97,
+    "expected_currency": "USD"
+  },
+  {
+    "name": "invalid new amount 1f",
+    "fields": {
+      "value": "1f",
+      "currency": "USD",
+      "_valueToSum": 21.97,
+      "fb_currency": "GBP"
+    },
+    "expected_value": 21.97,
+    "expected_currency": "USD"
+  },
+  {
+    "name": "invalid new amount 0x1.0p1",
+    "fields": {
+      "value": "0x1.0p1",
+      "currency": "USD",
+      "_valueToSum": 21.97,
+      "fb_currency": "GBP"
+    },
+    "expected_value": 21.97,
+    "expected_currency": "USD"
+  },
+  {
+    "name": "invalid new amount 1,23",
+    "fields": {
+      "value": "1,23",
+      "currency": "USD",
+      "_valueToSum": 21.97,
+      "fb_currency": "GBP"
+    },
+    "expected_value": 21.97,
+    "expected_currency": "USD"
+  },
+  {
+    "name": "neither pair is usable",
+    "fields": {
+      "value": "invalid",
+      "currency": " ",
+      "_valueToSum": "NaN",
+      "fb_currency": null
+    },
+    "expected_value": null,
+    "expected_currency": null
+  }
+]

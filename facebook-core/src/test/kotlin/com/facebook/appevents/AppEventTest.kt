@@ -124,46 +124,6 @@ class AppEventTest : FacebookPowerMockTestCase() {
     }
 
     @Test
-    fun testGameRefundUsesSdkMonetaryFieldsAfterSerialization() {
-        val cases = listOf(123 to "USD", "USD" to "GBP")
-
-        for ((newCurrency, sdkCurrency) in cases) {
-            val parameters = Bundle().apply {
-                when (newCurrency) {
-                    is Int -> putInt(AppEventsConstants.EVENT_PARAM_REFUND_CURRENCY, newCurrency)
-                    is String -> putString(AppEventsConstants.EVENT_PARAM_REFUND_CURRENCY, newCurrency)
-                }
-                putDouble(AppEventsConstants.EVENT_PARAM_REFUND_VALUE, 99.0)
-                putString(AppEventsConstants.EVENT_PARAM_CURRENCY, sdkCurrency)
-                putString(AppEventsConstants.EVENT_PARAM_TRANSACTION_ID, "canonical_tx")
-                putString("fb_transaction_id", "documented_tx")
-            }
-            val event = AppEvent(
-                contextName = "test-context",
-                eventName = AppEventsConstants.EVENT_NAME_REFUND,
-                valueToSum = 21.97,
-                parameters = parameters,
-                isImplicitlyLogged = false,
-                isInBackground = false,
-                currentSessionId = null
-            )
-            assertThat(event.getJSONObject().get(AppEventsConstants.EVENT_PARAM_REFUND_CURRENCY))
-                .isEqualTo(newCurrency.toString())
-            val transformed = checkNotNull(
-                AppEventsConversionsAPITransformer.transformEvents(
-                    JSONArray().put(event.getJSONObject()).toString()
-                )
-            )
-            val customData = JSONArray(transformed).getJSONObject(0).getJSONObject("custom_data")
-
-            assertThat(customData.getDouble("value")).isEqualTo(21.97)
-            assertThat(customData.getString("currency")).isEqualTo(sdkCurrency)
-            assertThat(customData.has("transaction_id")).isFalse()
-            assertThat(customData.has("fb_transaction_id")).isFalse()
-        }
-    }
-
-    @Test
     fun testManualGameEventKeepsLegacyParameterWireTypes() {
         val parameters = Bundle().apply {
             putString(AppEventsConstants.EVENT_PARAM_LEVEL, "chapter_03")
@@ -188,6 +148,34 @@ class AppEventTest : FacebookPowerMockTestCase() {
         assertThat(json.get(AppEventsConstants.EVENT_PARAM_SUCCESS)).isEqualTo("1")
         assertThat(json.get(AppEventsConstants.EVENT_PARAM_VALUE_TO_SUM)).isEqualTo(4.99)
         assertThat(json.has("_implicitlyLogged")).isFalse()
+    }
+
+    @Test
+    fun testGameRefundAliasesSurviveSdkSerializationWithEmptyLegacyFields() {
+        val parameters = Bundle().apply {
+            putDouble(AppEventsConstants.EVENT_PARAM_REFUND_VALUE, 9.99)
+            putString(AppEventsConstants.EVENT_PARAM_REFUND_CURRENCY, "USD")
+            putString(AppEventsConstants.EVENT_PARAM_VALUE_TO_SUM, "")
+            putString(AppEventsConstants.EVENT_PARAM_CURRENCY, "")
+        }
+        val event = AppEvent(
+            contextName = "test-context",
+            eventName = AppEventsConstants.EVENT_NAME_REFUND,
+            valueToSum = null,
+            parameters = parameters,
+            isImplicitlyLogged = false,
+            isInBackground = false,
+            currentSessionId = null
+        )
+        val transformed = checkNotNull(
+            AppEventsConversionsAPITransformer.transformEvents(
+                JSONArray().put(event.getJSONObject()).toString()
+            )
+        )
+        val customData = transformed.single()["custom_data"] as Map<*, *>
+
+        assertThat(customData["value"]).isEqualTo(9.99)
+        assertThat(customData["currency"]).isEqualTo("USD")
     }
 
     @Test

@@ -173,12 +173,19 @@ object AppEventsConversionsAPITransformer {
 
   const val TAG = "AppEventsConversionsAPITransformer"
 
-  private val gameCustomDataFields =
-      AppEventsConstants.GAME_STANDARD_EVENT_PARAMETER_NAMES -
-          setOf(
-              AppEventsConstants.EVENT_PARAM_REFUND_VALUE,
-              AppEventsConstants.EVENT_PARAM_REFUND_CURRENCY,
-              AppEventsConstants.EVENT_PARAM_TRANSACTION_ID)
+  private val gameEventDecimalPattern =
+      Regex("[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+  private val gameEventValueKeys =
+      listOf(
+          ConversionsAPICustomEventField.VALUE_TO_SUM.rawValue,
+          CustomEventField.VALUE_TO_SUM.rawValue,
+          "fb_value")
+  private val gameEventCurrencyKeys =
+      listOf(
+          ConversionsAPICustomEventField.CURRENCY.rawValue,
+          CustomEventField.CURRENCY.rawValue,
+          "_currency")
 
   data class SectionFieldMapping(
       var section: ConversionsAPISection,
@@ -472,7 +479,9 @@ object AppEventsConversionsAPITransformer {
       eventMapObject.keys.forEach inner@{ key ->
         val keyEnum = CustomEventField(key)
         if (keyEnum == null) {
-          if (isGameStandardEvent && key in gameCustomDataFields) {
+          if (
+              isGameStandardEvent &&
+                  key in AppEventsConstants.GAME_STANDARD_EVENT_PARAMETER_NAMES) {
             val value = eventMapObject[key]
             if (value != null && value !== JSONObject.NULL && !customData.containsKey(key)) {
               customData[key] = value
@@ -518,7 +527,18 @@ object AppEventsConversionsAPITransformer {
 
       if (isGameStandardEvent) {
         transformGameContent(eventMapObject, customData)
+        resolveGameAlias(
+            eventMapObject,
+            customData,
+            ConversionsAPICustomEventField.VALUE_TO_SUM,
+            gameEventValueKeys)
+        resolveGameAlias(
+            eventMapObject,
+            customData,
+            ConversionsAPICustomEventField.CURRENCY,
+            gameEventCurrencyKeys)
       }
+
       if (customData.isNotEmpty()) {
         transformedEvent[ConversionsAPISection.CUSTOM_DATA.rawValue] = customData
       }
@@ -570,6 +590,54 @@ object AppEventsConversionsAPITransformer {
       }
     }
   }
+
+  private fun resolveGameAlias(
+      event: Map<String, Any>,
+      customData: MutableMap<String, Any>,
+      field: ConversionsAPICustomEventField,
+      keys: List<String>
+  ) {
+    for (key in keys) {
+      val value = normalizeGameAliasValue(field, event[key]) ?: continue
+      customData[field.rawValue] = value
+      if (key != field.rawValue && event.containsKey(field.rawValue)) {
+        Logger.log(
+            LoggingBehavior.APP_EVENTS,
+            TAG,
+            "Using %s because %s is blank or invalid",
+            key,
+            field.rawValue)
+      }
+      return
+    }
+    customData.remove(field.rawValue)
+    if (keys.any { event.containsKey(it) }) {
+      Logger.log(
+          LoggingBehavior.APP_EVENTS,
+          TAG,
+          "Omitting unusable game event parameter: %s",
+          field.rawValue)
+    }
+  }
+
+  private fun normalizeGameAliasValue(field: ConversionsAPICustomEventField, value: Any?): Any? =
+      when (field) {
+        ConversionsAPICustomEventField.VALUE_TO_SUM ->
+            when (value) {
+              is Number -> value.toDouble().takeIf { it.isFinite() }
+              is String -> {
+                val decimal = value.trim()
+                if (gameEventDecimalPattern.matches(decimal)) {
+                  decimal.toDoubleOrNull()?.takeIf { it.isFinite() }
+                } else {
+                  null
+                }
+              }
+              else -> null
+            }
+        ConversionsAPICustomEventField.CURRENCY -> (value as? String)?.takeIf { it.isNotBlank() }
+        else -> null
+      }
 
   // MARK: user and app data transformations
   private fun transformAndUpdateAppData(
