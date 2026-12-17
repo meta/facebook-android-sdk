@@ -15,6 +15,7 @@ import com.facebook.FacebookTestUtility.assertEquals
 import com.facebook.MockSharedPreference
 import com.facebook.internal.SharedPreferencesUtil
 import com.facebook.internal.Utility.sha256hash
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
@@ -101,6 +102,24 @@ class UserDataStoreTest : FacebookPowerMockTestCase() {
     expected = JSONObject(expectedData as Map<*, *>)
     actual = JSONObject(UserDataStore.getHashedUserData())
     assertEquals(expected, actual)
+  }
+
+  @Test
+  fun testSetUserDataAndHashDoesNotDependOnTheDefaultLocale() {
+    val mockPreference = MockSharedPreference()
+    whenever(SharedPreferencesUtil.getDefaultSharedPreferences(any())).thenReturn(mockPreference)
+    Whitebox.setInternalState(UserDataStore::class.java, "initialized", AtomicBoolean(false))
+    val defaultLocale = Locale.getDefault()
+    try {
+      // In Turkish, "I" lowercases to a dotless "ı".
+      Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+      UserDataStore.setUserDataAndHash(
+          "Ismail@FB.COM", null, null, null, null, null, null, null, null, null)
+    } finally {
+      Locale.setDefault(defaultLocale)
+    }
+    val actual = JSONObject(UserDataStore.getHashedUserData())
+    assertThat(actual.getString(UserDataStore.EMAIL)).isEqualTo(sha256hash("ismail@fb.com"))
   }
 
   @Test
