@@ -74,6 +74,80 @@ class AppEventTest : FacebookPowerMockTestCase() {
     }
 
     @Test
+    fun testGameParameterValueConstantsSurviveSerialization() {
+        val cases = mapOf(
+            AppEventsConstants.EVENT_NAME_ROUND_ACTION to listOf(
+                Triple(AppEventsConstants.EVENT_PARAM_ACTION_TYPE,
+                    AppEventsConstants.EVENT_PARAM_VALUE_ACTION_TYPE_SPIN, "spin")
+            ),
+            AppEventsConstants.EVENT_NAME_COMBAT to listOf(
+                Triple(AppEventsConstants.EVENT_PARAM_PHASE,
+                    AppEventsConstants.EVENT_PARAM_VALUE_PHASE_START, "start"),
+                Triple(AppEventsConstants.EVENT_PARAM_RESULT,
+                    AppEventsConstants.EVENT_PARAM_VALUE_RESULT_WIN, "win")
+            ),
+            AppEventsConstants.EVENT_NAME_PREDICTED_LTV to listOf(
+                Triple(AppEventsConstants.EVENT_PARAM_LTV_TYPE,
+                    AppEventsConstants.EVENT_PARAM_VALUE_LTV_TYPE_IAP, "IAP")
+            ),
+            AppEventsConstants.EVENT_NAME_EARN_VIRTUAL_CURRENCY to listOf(
+                Triple(AppEventsConstants.EVENT_PARAM_RESOURCE_TYPE,
+                    AppEventsConstants.EVENT_PARAM_VALUE_RESOURCE_TYPE_COINS, "COINS")
+            ),
+            AppEventsConstants.EVENT_NAME_GIFT_TRANSACTION to listOf(
+                Triple(AppEventsConstants.EVENT_PARAM_GIFT_DIRECTION,
+                    AppEventsConstants.EVENT_PARAM_VALUE_GIFT_DIRECTION_SENT, "sent")
+            )
+        )
+
+        for ((eventName, fields) in cases) {
+            val parameters = Bundle().apply {
+                fields.forEach { (key, value, _) -> putString(key, value) }
+            }
+            val event = AppEvent(
+                contextName = "test-context",
+                eventName = eventName,
+                valueToSum = null,
+                parameters = parameters,
+                isImplicitlyLogged = false,
+                isInBackground = false,
+                currentSessionId = null
+            )
+
+            fields.forEach { (key, _, expected) ->
+                assertThat(event.getJSONObject().getString(key)).isEqualTo(expected)
+            }
+        }
+    }
+
+    @Test
+    fun testManualGameEventKeepsLegacyParameterWireTypes() {
+        val parameters = Bundle().apply {
+            putString(AppEventsConstants.EVENT_PARAM_LEVEL, "chapter_03")
+            putString(AppEventsConstants.EVENT_PARAM_DIFFICULTY, "normal")
+            putInt(AppEventsConstants.EVENT_PARAM_SUCCESS, 1)
+        }
+        val event = AppEvent(
+            contextName = "test-context",
+            eventName = AppEventsConstants.EVENT_NAME_LEVEL_END,
+            valueToSum = 4.99,
+            parameters = parameters,
+            isImplicitlyLogged = false,
+            isInBackground = false,
+            currentSessionId = null
+        )
+        val json = event.getJSONObject()
+
+        assertThat(json.getString(Constants.EVENT_NAME_EVENT_KEY))
+            .isEqualTo("fb_mobile_level_end")
+        assertThat(json.get(AppEventsConstants.EVENT_PARAM_LEVEL)).isEqualTo("chapter_03")
+        assertThat(json.get(AppEventsConstants.EVENT_PARAM_DIFFICULTY)).isEqualTo("normal")
+        assertThat(json.get(AppEventsConstants.EVENT_PARAM_SUCCESS)).isEqualTo("1")
+        assertThat(json.get(AppEventsConstants.EVENT_PARAM_VALUE_TO_SUM)).isEqualTo(4.99)
+        assertThat(json.has("_implicitlyLogged")).isFalse()
+    }
+
+    @Test
     fun testSdkInboundUrlOverridesDeveloperParameter() {
         val parameters = Bundle().apply {
             putString(Constants.EVENT_PARAM_INBOUND_URL, "developer-value")
