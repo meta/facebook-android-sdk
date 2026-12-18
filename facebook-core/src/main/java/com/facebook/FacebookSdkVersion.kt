@@ -9,5 +9,5 @@
 package com.facebook
 
 internal object FacebookSdkVersion {
-    const val BUILD = "19.0.1"
+    const val BUILD = "19.1.0"
 }
