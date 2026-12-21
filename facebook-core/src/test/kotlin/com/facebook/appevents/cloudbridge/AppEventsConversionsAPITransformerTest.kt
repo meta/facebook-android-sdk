@@ -10,6 +10,8 @@ package com.facebook.appevents.cloudbridge
 
 import com.facebook.FacebookTestUtility.assertNotNull
 import org.assertj.core.api.Assertions.assertThat
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -126,6 +128,163 @@ class AppEventsConversionsAPITransformerTest {
 
     val firstEvent = transformedEvents[0]
     checkIfCustomEvent1IsEqual(firstEvent)
+  }
+
+  @Test
+  fun testTransformEventsPreservesAcceptedGameParametersOnly() {
+    val events =
+        """[{"_eventName":"fb_mobile_social_action","_logTime":12345,"action_type":"reaction","score":null,"entity_id":"candidate-only"}]"""
+
+    val transformedEvents =
+        assertNotNull(AppEventsConversionsAPITransformer.transformEvents(events))
+    val customData =
+        transformedEvents[0][ConversionsAPISection.CUSTOM_DATA.rawValue] as Map<*, *>
+
+    assertThat(customData["action_type"]).isEqualTo("reaction")
+    assertThat(customData.containsKey("score")).isFalse()
+    assertThat(customData.containsKey("entity_id")).isFalse()
+  }
+
+  @Test
+  fun testTransformEventsDoesNotPreserveGameParametersForOtherEvents() {
+    val events =
+        """[{"_eventName":"Contact","_logTime":12345,"action_type":"reaction","fb_content_type":"product"}]"""
+
+    val transformedEvents =
+        assertNotNull(AppEventsConversionsAPITransformer.transformEvents(events))
+    val customData =
+        transformedEvents[0][ConversionsAPISection.CUSTOM_DATA.rawValue] as Map<*, *>
+
+    assertThat(customData.containsKey("action_type")).isFalse()
+    assertThat(customData[ConversionsAPICustomEventField.CONTENT_TYPE.rawValue])
+        .isEqualTo("product")
+  }
+
+  @Test
+  fun testTransformGameEventsPrefersUsableNewValueAndCurrencyAliases() {
+    val events =
+        """[{
+          "_eventName":"fb_mobile_refund",
+          "_logTime":12345,
+          "value":99.0,
+          "currency":"EUR",
+          "_valueToSum":21.97,
+          "fb_currency":"GBP"
+        }]"""
+
+    val transformedEvents =
+        assertNotNull(AppEventsConversionsAPITransformer.transformEvents(events))
+    val customData =
+        transformedEvents[0][ConversionsAPISection.CUSTOM_DATA.rawValue] as Map<*, *>
+
+    assertThat(customData[ConversionsAPICustomEventField.VALUE_TO_SUM.rawValue])
+        .isEqualTo(99.0)
+    assertThat(customData[ConversionsAPICustomEventField.CURRENCY.rawValue]).isEqualTo("EUR")
+  }
+
+  @Test
+  fun testTransformGameEventsFallsBackToAliasesForUnusableLegacyFields() {
+    val legacyValues =
+        listOf("", " ", "invalid", "NaN", "Infinity", "1e309", "1f", "0x1.0p1", JSONObject.NULL)
+    val legacyCurrencies = listOf("", " \t", 123, JSONObject.NULL)
+
+    legacyValues.forEach { legacyValue ->
+      legacyCurrencies.forEach { legacyCurrency ->
+        val event =
+            JSONObject()
+                .put("_eventName", "fb_mobile_refund")
+                .put("_logTime", 12345)
+                .put("value", "9.99")
+                .put("currency", "USD")
+                .put("_valueToSum", legacyValue)
+                .put("fb_currency", legacyCurrency)
+        val transformed =
+            assertNotNull(
+                AppEventsConversionsAPITransformer.transformEvents(JSONArray().put(event).toString()))
+        val customData = transformed.single()["custom_data"] as Map<*, *>
+
+        assertThat(customData["value"]).isEqualTo(9.99)
+        assertThat(customData["currency"]).isEqualTo("USD")
+      }
+    }
+  }
+
+  @Test
+  fun testTransformGameEventsFallsBackToUsableLegacyValuesIncludingZero() {
+    listOf(0, 0.0, -4.99, "0", "21.97", "-4.99", " 21.97 ").forEach { legacyValue ->
+      val event =
+          JSONObject()
+              .put("_eventName", "fb_mobile_refund")
+              .put("_logTime", 12345)
+              .put("value", "invalid")
+              .put("currency", " ")
+              .put("_valueToSum", legacyValue)
+              .put("fb_currency", "GBP")
+      val transformed =
+          assertNotNull(
+              AppEventsConversionsAPITransformer.transformEvents(JSONArray().put(event).toString()))
+      val customData = transformed.single()["custom_data"] as Map<*, *>
+
+      assertThat(customData["value"])
+          .isEqualTo(legacyValue.toString().trim().toDouble())
+      assertThat(customData["currency"]).isEqualTo("GBP")
+    }
+  }
+
+  @Test
+  fun testTransformGameEventsDoesNotReplaceLegacyFieldsWithUnusableAliases() {
+    val events =
+        """[{"_eventName":"fb_mobile_refund","_logTime":12345,"value":"invalid","currency":" ","_valueToSum":0,"fb_currency":"GBP"}]"""
+    val transformed = assertNotNull(AppEventsConversionsAPITransformer.transformEvents(events))
+    val customData = transformed.single()["custom_data"] as Map<*, *>
+
+    assertThat(customData["value"]).isEqualTo(0.0)
+    assertThat(customData["currency"]).isEqualTo("GBP")
+  }
+
+  @Test
+  fun testGameEventMonetaryAliasesMatchDeferredContractFixtures() {
+    val cases =
+        JSONArray(
+            checkNotNull(javaClass.getResourceAsStream("/deferred_game_event_monetary_alias_cases.json"))
+                .bufferedReader()
+                .use { it.readText() })
+    for (index in 0 until cases.length()) {
+      val case = cases.getJSONObject(index)
+      val event =
+          JSONObject(case.getJSONObject("fields").toString())
+              .put("_eventName", "fb_mobile_refund")
+              .put("_logTime", 12345)
+      val transformed =
+          assertNotNull(
+              AppEventsConversionsAPITransformer.transformEvents(JSONArray().put(event).toString()))
+      val customData = transformed.single()["custom_data"] as? Map<*, *> ?: emptyMap<Any, Any>()
+      if (case.isNull("expected_value")) {
+        assertThat(customData.containsKey("value")).describedAs(case.getString("name")).isFalse()
+      } else {
+        assertThat(customData["value"])
+            .describedAs(case.getString("name"))
+            .isEqualTo(case.getDouble("expected_value"))
+      }
+      if (case.isNull("expected_currency")) {
+        assertThat(customData.containsKey("currency")).describedAs(case.getString("name")).isFalse()
+      } else {
+        assertThat(customData["currency"])
+            .describedAs(case.getString("name"))
+            .isEqualTo(case.getString("expected_currency"))
+      }
+    }
+  }
+
+  @Test
+  fun testNonGameEventKeepsExistingMonetaryMapping() {
+    val events =
+        """[{"_eventName":"Contact","_logTime":12345,"value":99.0,"currency":"USD","_valueToSum":21.97,"fb_currency":"GBP"}]"""
+    val transformed = assertNotNull(AppEventsConversionsAPITransformer.transformEvents(events))
+    val customData = transformed.single()["custom_data"] as Map<*, *>
+
+    assertThat(customData["value"]).isEqualTo(21.97)
+    assertThat(customData["currency"]).isEqualTo("GBP")
   }
 
   @Test

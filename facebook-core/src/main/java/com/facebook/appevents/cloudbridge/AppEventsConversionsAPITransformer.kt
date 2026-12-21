@@ -173,6 +173,20 @@ object AppEventsConversionsAPITransformer {
 
   const val TAG = "AppEventsConversionsAPITransformer"
 
+  private val gameEventDecimalPattern =
+      Regex("[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+  private val gameEventValueKeys =
+      listOf(
+          ConversionsAPICustomEventField.VALUE_TO_SUM.rawValue,
+          CustomEventField.VALUE_TO_SUM.rawValue,
+          "fb_value")
+  private val gameEventCurrencyKeys =
+      listOf(
+          ConversionsAPICustomEventField.CURRENCY.rawValue,
+          CustomEventField.CURRENCY.rawValue,
+          "_currency")
+
   data class SectionFieldMapping(
       var section: ConversionsAPISection,
       var field: ConversionsAPIUserAndAppDataField?
@@ -401,6 +415,9 @@ object AppEventsConversionsAPITransformer {
           }
           return arrayOfMaps
         } catch (e: JSONException) {
+          if (field == CustomEventField.CONTENT_IDS.rawValue) {
+            return arrayListOf(param)
+          }
           Logger.log(
               LoggingBehavior.APP_EVENTS,
               TAG,
@@ -455,14 +472,27 @@ object AppEventsConversionsAPITransformer {
     events.forEach { eventMapObject ->
       val customData = mutableMapOf<String, Any>()
       val transformedEvent = mutableMapOf<String, Any>()
+      val eventName = eventMapObject[CustomEventField.EVENT_NAME.rawValue] as? String
+      val isGameStandardEvent = eventName in AppEventsConstants.GAME_STANDARD_EVENT_NAMES
 
       // foe each keyVal pair in the event, convert it
       eventMapObject.keys.forEach inner@{ key ->
         val keyEnum = CustomEventField(key)
-        val mapping = customEventTransformations[keyEnum]
-
-        if (keyEnum == null || mapping == null) {
+        if (keyEnum == null) {
+          if (
+              isGameStandardEvent &&
+                  key in AppEventsConstants.GAME_STANDARD_EVENT_PARAMETER_NAMES) {
+            val value = eventMapObject[key]
+            if (value != null && value !== JSONObject.NULL && !customData.containsKey(key)) {
+              customData[key] = value
+            }
+          }
           return@inner // continue
+        }
+        val mapping = customEventTransformations[keyEnum] ?: return@inner
+        if (isGameStandardEvent &&
+            (keyEnum == CustomEventField.CONTENT_IDS || keyEnum == CustomEventField.CONTENTS)) {
+          return@inner
         }
 
         val section = mapping.section
@@ -495,6 +525,20 @@ object AppEventsConversionsAPITransformer {
         }
       }
 
+      if (isGameStandardEvent) {
+        transformGameContent(eventMapObject, customData)
+        resolveGameAlias(
+            eventMapObject,
+            customData,
+            ConversionsAPICustomEventField.VALUE_TO_SUM,
+            gameEventValueKeys)
+        resolveGameAlias(
+            eventMapObject,
+            customData,
+            ConversionsAPICustomEventField.CURRENCY,
+            gameEventCurrencyKeys)
+      }
+
       if (customData.isNotEmpty()) {
         transformedEvent[ConversionsAPISection.CUSTOM_DATA.rawValue] = customData
       }
@@ -504,6 +548,96 @@ object AppEventsConversionsAPITransformer {
 
     return transformedEvents
   }
+
+  private fun transformGameContent(
+      event: Map<String, Any>,
+      customData: MutableMap<String, Any>
+  ) {
+    val contentId = event[CustomEventField.CONTENT_IDS.rawValue]
+    if (contentId != null && contentId !== JSONObject.NULL) {
+      val items = gameContentArray(contentId) ?: listOf(contentId)
+      val isItemList = items.isNotEmpty() && items.all { it is Map<*, *> }
+      val field =
+          if (isItemList) ConversionsAPICustomEventField.CONTENTS
+          else ConversionsAPICustomEventField.CONTENT_IDS
+      customData[field.rawValue] = items
+    }
+    // Explicit fb_content takes precedence over item objects supplied through fb_content_id.
+    val content = event[CustomEventField.CONTENTS.rawValue]
+    if (content != null && content !== JSONObject.NULL) {
+      gameContentArray(content)?.let {
+        customData[ConversionsAPICustomEventField.CONTENTS.rawValue] = it
+      }
+    }
+  }
+
+  private fun gameContentArray(value: Any): List<Any?>? {
+    val array =
+        try {
+          when (value) {
+            is String -> JSONArray(value)
+            is JSONArray -> value
+            is List<*> -> JSONArray(value)
+            else -> return null
+          }
+        } catch (e: JSONException) {
+          return null
+        }
+    return (0 until array.length()).map { index ->
+      when (val item = array.get(index)) {
+        is JSONObject -> convertJSONObjectToHashMap(item)
+        else -> item
+      }
+    }
+  }
+
+  private fun resolveGameAlias(
+      event: Map<String, Any>,
+      customData: MutableMap<String, Any>,
+      field: ConversionsAPICustomEventField,
+      keys: List<String>
+  ) {
+    for (key in keys) {
+      val value = normalizeGameAliasValue(field, event[key]) ?: continue
+      customData[field.rawValue] = value
+      if (key != field.rawValue && event.containsKey(field.rawValue)) {
+        Logger.log(
+            LoggingBehavior.APP_EVENTS,
+            TAG,
+            "Using %s because %s is blank or invalid",
+            key,
+            field.rawValue)
+      }
+      return
+    }
+    customData.remove(field.rawValue)
+    if (keys.any { event.containsKey(it) }) {
+      Logger.log(
+          LoggingBehavior.APP_EVENTS,
+          TAG,
+          "Omitting unusable game event parameter: %s",
+          field.rawValue)
+    }
+  }
+
+  private fun normalizeGameAliasValue(field: ConversionsAPICustomEventField, value: Any?): Any? =
+      when (field) {
+        ConversionsAPICustomEventField.VALUE_TO_SUM ->
+            when (value) {
+              is Number -> value.toDouble().takeIf { it.isFinite() }
+              is String -> {
+                val decimal = value.trim()
+                if (gameEventDecimalPattern.matches(decimal)) {
+                  decimal.toDoubleOrNull()?.takeIf { it.isFinite() }
+                } else {
+                  null
+                }
+              }
+              else -> null
+            }
+        ConversionsAPICustomEventField.CURRENCY -> (value as? String)?.takeIf { it.isNotBlank() }
+        else -> null
+      }
 
   // MARK: user and app data transformations
   private fun transformAndUpdateAppData(

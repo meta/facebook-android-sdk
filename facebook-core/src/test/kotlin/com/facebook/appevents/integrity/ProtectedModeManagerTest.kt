@@ -11,7 +11,11 @@ package com.facebook.appevents.integrity
 import android.os.Bundle
 import com.facebook.FacebookPowerMockTestCase
 import com.facebook.FacebookSdk
-import com.facebook.internal.*
+import com.facebook.appevents.AppEventsConstants
+import com.facebook.internal.FacebookRequestErrorClassification
+import com.facebook.internal.FetchedAppSettings
+import com.facebook.internal.FetchedAppSettingsManager
+import com.facebook.internal.SmartLoginOption
 import org.assertj.core.api.Assertions
 import org.junit.Assert.assertTrue
 import org.json.JSONArray
@@ -232,10 +236,14 @@ class ProtectedModeManagerTest : FacebookPowerMockTestCase() {
             "fb_registration_method",
             /* duplicated fb_search_string */
             "fb_success",
+
             "pm",
             "_audiencePropertyIds",
             "cs_maca"
-        )
+        ).apply {
+            addAll(AppEventsConstants.GAME_STANDARD_EVENT_PARAMETER_NAMES -
+                setOf("value", "currency", "transaction_id"))
+        }
         assertEquals(expectedParameters, ProtectedModeManager.defaultStandardParameterNames)
     }
 
@@ -324,6 +332,143 @@ class ProtectedModeManagerTest : FacebookPowerMockTestCase() {
         // We use static standard params list defined in FB SDK.
         ProtectedModeManager.processParametersForProtectedMode(mockParameters)
         assertEqual(mockParameters, expectedParameters)
+    }
+
+    @Test
+    fun `test fallback retains accepted game parameter and removes candidate`() {
+        initMockFetchedAppSettings(emptyJSONArray)
+        ProtectedModeManager.enable()
+        val parameters = Bundle().apply {
+            putString("action_type", "reaction")
+            putString("entity_id", "candidate-only")
+        }
+
+        ProtectedModeManager.processParametersForProtectedMode(
+            parameters,
+            AppEventsConstants.EVENT_NAME_SOCIAL_ACTION
+        )
+
+        assertEquals("reaction", parameters.getString("action_type"))
+        Assertions.assertThat(parameters.containsKey("entity_id")).isFalse()
+    }
+
+    @Test
+    fun `test game fallback removes monetary aliases and keeps SDK monetary parameters`() {
+        initMockFetchedAppSettings(emptyJSONArray)
+        ProtectedModeManager.enable()
+        val parameters = Bundle().apply {
+            putString("value", "99.0")
+            putString("currency", "GBP")
+            putString("transaction_id", "canonical_tx")
+            putString("_valueToSum", "21.97")
+            putString("fb_currency", "USD")
+            putString("coupon", "refund_coupon")
+        }
+
+        ProtectedModeManager.processParametersForProtectedMode(
+            parameters,
+            AppEventsConstants.EVENT_NAME_REFUND
+        )
+
+        Assertions.assertThat(parameters.containsKey("value")).isFalse()
+        Assertions.assertThat(parameters.containsKey("currency")).isFalse()
+        Assertions.assertThat(parameters.containsKey("transaction_id")).isFalse()
+        assertEquals("21.97", parameters.getString("_valueToSum"))
+        assertEquals("USD", parameters.getString("fb_currency"))
+        assertEquals("refund_coupon", parameters.getString("coupon"))
+        assertEquals("{\"cd\":true}", parameters.getString("pm_metadata"))
+    }
+
+    @Test
+    fun `test server can explicitly allow monetary aliases for any event`() {
+        initMockFetchedAppSettings(JSONArray().put("value").put("currency").put("transaction_id"))
+        ProtectedModeManager.enable()
+        for (eventName in listOf(AppEventsConstants.EVENT_NAME_REFUND, AppEventsConstants.EVENT_NAME_CONTACT)) {
+            val parameters = Bundle().apply {
+                putString("value", "99.0")
+                putString("currency", "GBP")
+                putString("transaction_id", "canonical_tx")
+                putString("coupon", "refund_coupon")
+            }
+
+            ProtectedModeManager.processParametersForProtectedMode(parameters, eventName)
+
+            assertEquals("99.0", parameters.getString("value"))
+            assertEquals("GBP", parameters.getString("currency"))
+            assertEquals("canonical_tx", parameters.getString("transaction_id"))
+            Assertions.assertThat(parameters.containsKey("coupon")).isFalse()
+        }
+    }
+
+    @Test
+    fun `test disabled protected mode preserves monetary aliases`() {
+        ProtectedModeManager.disable()
+        val parameters = Bundle().apply {
+            putString("value", "99.0")
+            putString("currency", "GBP")
+            putString("transaction_id", "canonical_tx")
+        }
+
+        ProtectedModeManager.processParametersForProtectedMode(parameters, AppEventsConstants.EVENT_NAME_REFUND)
+
+        assertEquals("99.0", parameters.getString("value"))
+        assertEquals("GBP", parameters.getString("currency"))
+        assertEquals("canonical_tx", parameters.getString("transaction_id"))
+        Assertions.assertThat(parameters.containsKey("pm")).isFalse()
+    }
+
+    @Test
+    fun `test fallback removes game-only parameter from non-game event`() {
+        initMockFetchedAppSettings(emptyJSONArray)
+        ProtectedModeManager.enable()
+        val parameters = Bundle().apply {
+            putString("action_type", "reaction")
+            putString("predicted_ltv", "12.34")
+        }
+
+        ProtectedModeManager.processParametersForProtectedMode(
+            parameters,
+            AppEventsConstants.EVENT_NAME_CONTACT
+        )
+
+        Assertions.assertThat(parameters.containsKey("action_type")).isFalse()
+        assertEquals("12.34", parameters.getString("predicted_ltv"))
+    }
+
+    @Test
+    fun `test server allowed game parameter survives a non-game event`() {
+        initMockFetchedAppSettings(JSONArray().put("action_type"))
+        ProtectedModeManager.enable()
+        val parameters = Bundle().apply {
+            putString("action_type", "reaction")
+            putString("entity_type", "post")
+        }
+
+        ProtectedModeManager.processParametersForProtectedMode(
+            parameters,
+            AppEventsConstants.EVENT_NAME_CONTACT
+        )
+
+        assertEquals("reaction", parameters.getString("action_type"))
+        Assertions.assertThat(parameters.containsKey("entity_type")).isFalse()
+    }
+
+    @Test
+    fun `test server list does not inherit game parameter fallback`() {
+        initMockFetchedAppSettings(JSONArray().put("fb_level"))
+        ProtectedModeManager.enable()
+        val parameters = Bundle().apply {
+            putString("fb_level", "chapter_03")
+            putString("difficulty", "normal")
+        }
+
+        ProtectedModeManager.processParametersForProtectedMode(
+            parameters,
+            AppEventsConstants.EVENT_NAME_LEVEL_START
+        )
+
+        assertEquals("chapter_03", parameters.getString("fb_level"))
+        Assertions.assertThat(parameters.containsKey("difficulty")).isFalse()
     }
 
     @Test

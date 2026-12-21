@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - User data is lowercased with `Locale.ROOT` before hashing. With a Turkish or Azerbaijani default locale, an email with a capital I failed the address check and the hash of an empty string was stored.
 
+## [19.1.0]
+
+### Added
+- Added 34 new standard events, including e-commerce, social, and gaming-specific events. For a full
+  list, visit dev docs (https://developers.facebook.com/documentation/app-events/reference)
+
 ## [19.0.1]
 
 ### Fixed
@@ -573,7 +579,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- Links -->
 
-[Unreleased]: https://github.com/meta/facebook-android-sdk/compare/sdk-version-19.0.1...HEAD
+[Unreleased]: https://github.com/meta/facebook-android-sdk/compare/sdk-version-19.1.0...HEAD
+[19.1.0]: https://github.com/meta/facebook-android-sdk/compare/sdk-version-19.0.1...sdk-version-19.1.0
 [19.0.1]: https://github.com/meta/facebook-android-sdk/compare/sdk-version-19.0.0...sdk-version-19.0.1
 [19.0.0]: https://github.com/meta/facebook-android-sdk/compare/sdk-version-18.3.0...sdk-version-19.0.0
 [18.3.0]: https://github.com/meta/facebook-android-sdk/compare/sdk-version-18.2.3...sdk-version-18.3.0
