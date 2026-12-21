@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- User data is lowercased with `Locale.ROOT` before hashing. With a Turkish or Azerbaijani default locale, an email with a capital I failed the address check and the hash of an empty string was stored.
+
 ## [19.1.0]
 
 ### Added

@@ -199,7 +199,7 @@ object UserDataStore {
       val rawVal = ud[key] ?: continue
       val value = rawVal.toString()
       if (maybeSHA256Hashed(value)) {
-        externalHashedUserData[key] = value.lowercase(Locale.getDefault())
+        externalHashedUserData[key] = value.lowercase(Locale.ROOT)
       } else {
         val encryptedValue = sha256hash(normalizeData(key, value))
         if (encryptedValue != null) {
@@ -245,7 +245,9 @@ object UserDataStore {
   }
 
   private fun normalizeData(type: String, data: String): String {
-    var normalized = data.trim { it <= ' ' }.lowercase(Locale.getDefault())
+    // Locale.ROOT: with a Turkish or Azerbaijani default locale, "I" would become a dotless "ı",
+    // so the hash would not match other channels and an email would fail the address check.
+    var normalized = data.trim { it <= ' ' }.lowercase(Locale.ROOT)
     if (EMAIL == type) {
       return if (Patterns.EMAIL_ADDRESS.matcher(normalized).matches()) {
         normalized
