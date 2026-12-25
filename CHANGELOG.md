@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Fixed floating-point precision loss when converting Google Play Billing in-app purchase `price_amount_micros` to `BigDecimal` in `AutomaticAnalyticsLogger`.
+
 ## [19.1.0]
 
 ### Added

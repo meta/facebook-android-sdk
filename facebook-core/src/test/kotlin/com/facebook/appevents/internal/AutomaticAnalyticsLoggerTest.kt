@@ -444,7 +444,7 @@ class AutomaticAnalyticsLoggerTest : FacebookPowerMockTestCase() {
             )
         ).isEqualTo("P1W")
         Assertions.assertThat(currency).isEqualTo(Currency.getInstance("USD"))
-        Assertions.assertThat(amount).isEqualTo(BigDecimal(3.99))
+        Assertions.assertThat(amount).isEqualByComparingTo(BigDecimal("3.99"))
         Assertions.assertThat(eventName).isEqualTo(AppEventsConstants.EVENT_NAME_START_TRIAL)
         Assertions.assertThat(
             OperationalData.getParameter(
@@ -559,7 +559,7 @@ class AutomaticAnalyticsLoggerTest : FacebookPowerMockTestCase() {
             )
         ).isEqualTo("P1W")
         Assertions.assertThat(currency).isEqualTo(Currency.getInstance("USD"))
-        Assertions.assertThat(amount).isEqualTo(BigDecimal(3.99))
+        Assertions.assertThat(amount).isEqualByComparingTo(BigDecimal("3.99"))
         Assertions.assertThat(eventName).isEqualTo(AppEventsConstants.EVENT_NAME_SUBSCRIBE)
         Assertions.assertThat(
             OperationalData.getParameter(
@@ -675,7 +675,7 @@ class AutomaticAnalyticsLoggerTest : FacebookPowerMockTestCase() {
         Assertions.assertThat(validBasePlan)
             .isTrue()
         Assertions.assertThat(currency).isEqualTo(Currency.getInstance("USD"))
-        Assertions.assertThat(amount).isEqualTo(BigDecimal(3.99))
+        Assertions.assertThat(amount).isEqualByComparingTo(BigDecimal("3.99"))
         Assertions.assertThat(eventName).isEqualTo(AppEventsConstants.EVENT_NAME_SUBSCRIBE)
         Assertions.assertThat(
             OperationalData.getParameter(
@@ -791,7 +791,7 @@ class AutomaticAnalyticsLoggerTest : FacebookPowerMockTestCase() {
         Assertions.assertThat(validBasePlan)
             .isTrue()
         Assertions.assertThat(currency).isEqualTo(Currency.getInstance("USD"))
-        Assertions.assertThat(amount).isEqualTo(BigDecimal(3.99))
+        Assertions.assertThat(amount).isEqualByComparingTo(BigDecimal("3.99"))
         Assertions.assertThat(eventName).isEqualTo(Constants.EVENT_NAME_SUBSCRIPTION_RESTORED)
         Assertions.assertThat(
             OperationalData.getParameter(
@@ -2048,7 +2048,7 @@ class AutomaticAnalyticsLoggerTest : FacebookPowerMockTestCase() {
             )
         ).isEqualTo("inapp")
         Assertions.assertThat(currency).isEqualTo(Currency.getInstance("USD"))
-        Assertions.assertThat(amount).isEqualTo(BigDecimal(12))
+        Assertions.assertThat(amount).isEqualByComparingTo(BigDecimal("12"))
         Assertions.assertThat(
             OperationalData.getParameter(
                 OperationalDataEnum.IAPParameters,
@@ -2166,7 +2166,7 @@ class AutomaticAnalyticsLoggerTest : FacebookPowerMockTestCase() {
             )
         ).isEqualTo("inapp")
         Assertions.assertThat(currency).isEqualTo(Currency.getInstance("USD"))
-        Assertions.assertThat(amount).isEqualTo(BigDecimal(12))
+        Assertions.assertThat(amount).isEqualByComparingTo(BigDecimal("12"))
         Assertions.assertThat(
             OperationalData.getParameter(
                 OperationalDataEnum.IAPParameters,
@@ -2481,7 +2481,7 @@ class AutomaticAnalyticsLoggerTest : FacebookPowerMockTestCase() {
             )
         ).isEqualTo("inapp")
         Assertions.assertThat(currency).isEqualTo(Currency.getInstance("USD"))
-        Assertions.assertThat(amount).isEqualTo(BigDecimal(12))
+        Assertions.assertThat(amount).isEqualByComparingTo(BigDecimal("12"))
         Assertions.assertThat(eventName).isEqualTo(Constants.EVENT_NAME_PURCHASE_RESTORED)
         Assertions.assertThat(
             OperationalData.getParameter(
@@ -2506,5 +2506,65 @@ class AutomaticAnalyticsLoggerTest : FacebookPowerMockTestCase() {
         whenever(FacebookSdk.getAutoLogAppEventsEnabled()).thenReturn(true)
         val result2 = AutomaticAnalyticsLogger.isImplicitPurchaseLoggingEnabled()
         assertEquals(true, result2)
+    }
+
+    @Test
+    fun `test purchase price micros convert to exact BigDecimal without floating point drift`() {
+        AutomaticAnalyticsLogger.logPurchase(
+            subscriptionPurchase,
+            subscriptionDetailsGPBLV2V4,
+            true,
+            InAppPurchaseUtils.BillingClientVersion.V2_V4
+        )
+        Assertions.assertThat(amount?.toPlainString()).isEqualTo("3.990000")
+        Assertions.assertThat(amount).isEqualByComparingTo(BigDecimal("3.99"))
+
+        amount = null
+        AutomaticAnalyticsLogger.logPurchase(
+            subscriptionPurchase,
+            subscriptionDetailsGPBLV5V7,
+            true,
+            InAppPurchaseUtils.BillingClientVersion.V5_V7
+        )
+        Assertions.assertThat(amount?.toPlainString()).isEqualTo("3.990000")
+        Assertions.assertThat(amount).isEqualByComparingTo(BigDecimal("3.99"))
+
+        amount = null
+        val fractionalOneTimePurchaseDetails =
+            "{\"productId\":\"id123\",\"type\":\"inapp\",\"oneTimePurchaseOfferDetails\":{\"priceAmountMicros\":4990000,\"priceCurrencyCode\":\"USD\"}}"
+        AutomaticAnalyticsLogger.logPurchase(
+            oneTimePurchase,
+            fractionalOneTimePurchaseDetails,
+            false,
+            InAppPurchaseUtils.BillingClientVersion.V5_V7
+        )
+        Assertions.assertThat(amount?.toPlainString()).isEqualTo("4.990000")
+        Assertions.assertThat(amount).isEqualByComparingTo(BigDecimal("4.99"))
+    }
+
+    @Test
+    fun `test GPBL V8 offer list and edge-case micros preserve exact decimal scale`() {
+        val multiOfferDetails =
+            "{\"productId\":\"id123\",\"type\":\"inapp\",\"oneTimePurchaseOfferDetailsList\":[" +
+                "{\"priceAmountMicros\":9990000,\"priceCurrencyCode\":\"USD\"}," +
+                "{\"priceAmountMicros\":19990000,\"priceCurrencyCode\":\"USD\"}," +
+                "{\"priceAmountMicros\":0,\"priceCurrencyCode\":\"USD\"}," +
+                "{\"priceAmountMicros\":1234567,\"priceCurrencyCode\":\"USD\"}," +
+                "{\"priceAmountMicros\":9007199254740993,\"priceCurrencyCode\":\"USD\"}" +
+                "]}"
+        val paramsList = AutomaticAnalyticsLogger.getPurchaseLoggingParameters(
+            oneTimePurchase,
+            multiOfferDetails,
+            InAppPurchaseUtils.BillingClientVersion.V5_V7
+        )
+        Assertions.assertThat(paramsList).isNotNull()
+        Assertions.assertThat(paramsList?.map { it.purchaseAmount.toPlainString() })
+            .containsExactly(
+                "9.990000",
+                "19.990000",
+                "0.000000",
+                "1.234567",
+                "9007199254.740993"
+            )
     }
 }
