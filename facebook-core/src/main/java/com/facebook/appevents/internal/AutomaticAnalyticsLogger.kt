@@ -12,6 +12,7 @@ import android.app.Application
 import android.os.Bundle
 import android.util.Log
 import androidx.annotation.RestrictTo
+import androidx.annotation.VisibleForTesting
 import com.facebook.FacebookSdk
 import com.facebook.appevents.AppEventsConstants
 import com.facebook.appevents.AppEventsLogger
@@ -214,7 +215,8 @@ object AutomaticAnalyticsLogger {
                 settings.iAPAutomaticLoggingEnabled
     }
 
-    private fun getPurchaseLoggingParameters(
+    @VisibleForTesting
+    internal fun getPurchaseLoggingParameters(
         purchase: String,
         skuDetails: String,
         billingClientVersion: InAppPurchaseUtils.BillingClientVersion?
@@ -292,7 +294,7 @@ object AutomaticAnalyticsLogger {
             }
         }
         return PurchaseLoggingParameters(
-            BigDecimal(skuDetailsJSON.getLong(Constants.GP_IAP_PRICE_AMOUNT_MICROS_V2V4) / 1_000_000.0),
+            priceMicrosToBigDecimal(skuDetailsJSON.getLong(Constants.GP_IAP_PRICE_AMOUNT_MICROS_V2V4)),
             Currency.getInstance(skuDetailsJSON.getString(Constants.GP_IAP_PRICE_CURRENCY_CODE_V2V4)),
             params,
             operationalData
@@ -364,7 +366,7 @@ object AutomaticAnalyticsLogger {
                 }
                 subscriptionParametersList.add(
                     PurchaseLoggingParameters(
-                        BigDecimal(subscriptionJSON.getLong(Constants.GP_IAP_PRICE_AMOUNT_MICROS_V5V7) / 1_000_000.0),
+                        priceMicrosToBigDecimal(subscriptionJSON.getLong(Constants.GP_IAP_PRICE_AMOUNT_MICROS_V5V7)),
                         Currency.getInstance(subscriptionJSON.getString(Constants.GP_IAP_PRICE_CURRENCY_CODE_V5V7)),
                         planSpecificBundle,
                         planSpecificOperationalData
@@ -399,7 +401,7 @@ object AutomaticAnalyticsLogger {
                 }
                 oneTimePurchaseParameters.add(
                     PurchaseLoggingParameters(
-                        BigDecimal(offer.first / 1_000_000.0),
+                        priceMicrosToBigDecimal(offer.first),
                         offer.second,
                         // Price and currency differ by offer; the remaining metadata describes the
                         // same purchase. Copies isolate later dedupe annotations between candidates.
@@ -605,3 +607,7 @@ object AutomaticAnalyticsLogger {
         var operationalData: OperationalData
     )
 }
+
+@VisibleForTesting
+internal fun priceMicrosToBigDecimal(priceAmountMicros: Long): BigDecimal =
+    BigDecimal.valueOf(priceAmountMicros, 6)
