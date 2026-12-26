@@ -44,6 +44,25 @@ class AppEventTest : FacebookPowerMockTestCase() {
     }
 
     @Test
+    fun testFloatingPointValueToSumParameterIsRecordedAsNumber() {
+        val floatEvent = createAppEvent(
+            Bundle().apply { putFloat(AppEventsConstants.EVENT_PARAM_VALUE_TO_SUM, 4.99f) }
+        )
+        val doubleEvent = createAppEvent(
+            Bundle().apply {
+                putDouble(AppEventsConstants.EVENT_PARAM_VALUE_TO_SUM, 9.99)
+                putString("label", "value")
+            }
+        )
+
+        assertThat(floatEvent.getJSONObject().get(AppEventsConstants.EVENT_PARAM_VALUE_TO_SUM))
+            .isEqualTo(4.99f.toDouble())
+        assertThat(doubleEvent.getJSONObject().get(AppEventsConstants.EVENT_PARAM_VALUE_TO_SUM))
+            .isEqualTo(9.99)
+        assertThat(doubleEvent.getJSONObject().get("label")).isEqualTo("value")
+    }
+
+    @Test
     fun testAppEventSerializedChecksum() {
         val appEvent1 = AppEventTestUtilities.getTestAppEvent()
         val byteArrayOutputStream = ByteArrayOutputStream()
