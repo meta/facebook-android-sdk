@@ -113,7 +113,14 @@ class AppEvent : Serializable {
         if (parameters != null) {
             val processedParam = validateParameters(parameters)
             for (key in processedParam.keys) {
-                eventObject.put(key, processedParam[key])
+                val value = processedParam[key]
+                val numericValueToSum =
+                    if (key == AppEventsConstants.EVENT_PARAM_VALUE_TO_SUM) {
+                        value?.toDoubleOrNull()?.takeIf { it.isFinite() }
+                    } else {
+                        null
+                    }
+                eventObject.put(key, numericValueToSum ?: value)
             }
         }
         if (!inboundUrl.isNullOrEmpty()) {
